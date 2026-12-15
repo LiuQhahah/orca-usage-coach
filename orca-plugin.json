@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 2,
+  "id": "usage-coach",
+  "name": "Orca Usage Coach",
+  "version": "0.1.0",
+  "description": "Inspect Orca usage, score five dimensions, and suggest concrete improvements.",
+  "engines": {
+    "orca": ">=1.4.247"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "usage-coach",
+        "title": "Orca Usage Coach",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

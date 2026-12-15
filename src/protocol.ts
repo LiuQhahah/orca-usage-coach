@@ -1,0 +1,152 @@
+// The panel <-> worker contract and the data types shared by the collector, analyzer and UI.
+export type Severity = 'critical' | 'high' | 'medium' | 'low'
+
+export type DimensionId = 'workspace' | 'agents' | 'automations' | 'infrastructure' | 'hygiene'
+
+export type Dimension = {
+  id: DimensionId
+  label: string
+  score: number
+  weight: number
+  summary: string
+}
+
+export type Recommendation = {
+  id: string
+  severity: Severity
+  dimension: DimensionId
+  title: string
+  detail: string
+  action: string
+}
+
+export type Metric = {
+  label: string
+  value: string
+}
+
+export type UsageReport = {
+  generatedAt: number
+  score: number
+  grade: 'A' | 'B' | 'C' | 'D'
+  gradeLabel: string
+  headline: string
+  dimensions: Dimension[]
+  recommendations: Recommendation[]
+  wins: string[]
+  metrics: Metric[]
+  warnings: string[]
+}
+
+// ---- Raw data collected from the Orca CLI ------------------------------------------------
+
+export type Worktree = {
+  id: string
+  repo: string
+  name: string
+  path: string
+  kind: string
+  branch: string
+  status: string
+  workspaceStatus: string
+  isMain: boolean
+  isArchived: boolean
+  comment: string
+  unread: boolean
+  liveTerminals: number
+  agentCount: number
+  createdAt: number
+  lastActivityAt: number
+}
+
+export type AgentSession = {
+  id: string
+  agent: string
+  kind: string
+  state: string
+  title: string
+  workspace: string
+  repo: string
+  hostId: string
+  updatedAt: number
+}
+
+export type AutomationRun = {
+  number: number
+  status: string
+  error: string
+  errorCode: string
+  output: string
+  createdAt: number
+}
+
+export type Automation = {
+  id: string
+  name: string
+  agentId: string
+  enabled: boolean
+  workspaceMode: string
+  workspace: string
+  rrule: string
+  lastRunAt: number
+  runs: AutomationRun[]
+}
+
+export type RepoInfo = {
+  name: string
+  path: string
+  kind: string
+  setup: string
+  archive: string
+  visibility: string
+}
+
+export type HostInfo = {
+  name: string
+  kind: string
+  connected: boolean
+}
+
+export type PluginInfo = {
+  key: string
+  name: string
+  version: string
+  status: string
+  isDev: boolean
+  official: boolean
+  bundled: boolean
+  capabilities: number
+}
+
+export type McpInfo = {
+  name: string
+  enabledForNewWorkspaces: boolean
+  enabledWorkspaceCount: number
+}
+
+export type UsageSnapshot = {
+  generatedAt: number
+  worktrees: Worktree[]
+  agents: AgentSession[]
+  automations: Automation[]
+  repos: RepoInfo[]
+  hosts: HostInfo[]
+  plugins: PluginInfo[]
+  mcp: McpInfo[]
+  installedAgents: string[]
+  warnings: string[]
+}
+
+export {}
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** Returns the last stored report, computing one on first use. */
+    'usage.get': { output: UsageReport }
+    /** Re-reads the Orca CLI and recomputes the report. */
+    'usage.refresh': { output: UsageReport }
+  }
+  interface PluginPanelEvents {
+    'usage.changed': { report: UsageReport }
+  }
+}

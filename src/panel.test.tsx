@@ -1,0 +1,26 @@
+// Runs the panel against a mocked worker request so the whole UI renders without Orca's CLI.
+import { assert, mockHost, mount, test } from 'orca/testing'
+import * as panel from './panel'
+import { sampleReport } from './fixtures'
+
+test('shows the score, dimensions and recommendations', async () => {
+  const report = sampleReport()
+  const host = mockHost({
+    requests: {
+      'usage.get': report,
+      'usage.refresh': report
+    }
+  })
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: new RegExp(`${report.score} / 100`) }), 'score shown')
+  assert.ok(view.find({ label: /工作区隔离/ }), 'dimension card shown')
+  assert.ok(view.find({ text: '改进建议' }), 'recommendations heading shown')
+  assert.ok(view.find({ label: '值得表扬' }), 'wins card shown')
+
+  await view.press({ text: '重新扫描' })
+  assert.ok(view.find({ text: new RegExp(`${report.score} / 100`) }), 'score shown')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

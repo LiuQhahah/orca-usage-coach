@@ -1,0 +1,41 @@
+// The plugin's worker. Orca starts it on the panel's first request and transpiles this file when
+// it loads: no build step. The report is stored so a reopened panel paints immediately.
+import type { OrcaWorkerApi } from 'orca/worker'
+import { analyzeUsage } from './analyzer'
+import { collectSnapshot } from './collector'
+import type { UsageReport } from './protocol'
+
+const REPORT_KEY = 'usage-report'
+
+
+function isReport(value: unknown): value is UsageReport {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const report = value as Partial<UsageReport>
+  return typeof report.score === 'number' && Array.isArray(report.dimensions)
+}
+
+async function scan(orca: OrcaWorkerApi): Promise<UsageReport> {
+  const snapshot = await collectSnapshot()
+  const report = analyzeUsage(snapshot)
+  await orca.storage.set(REPORT_KEY, report)
+  return report
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  orca.panels.handle('usage.get', async () => {
+    const stored = await orca.storage.get(REPORT_KEY)
+    if (isReport(stored)) return stored
+    return scan(orca)
+  })
+
+  orca.panels.handle('usage.refresh', async () => {
+    try {
+      const report = await scan(orca)
+      orca.panels.post('usage.changed', { report })
+      return report
+    } catch (error) {
+      orca.log(`usage scan failed: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
+    }
+  })
+}

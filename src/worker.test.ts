@@ -1,0 +1,209 @@
+// Runs the pure analyzer and collector against deterministic fixtures. The real worker handler
+// is exercised by `orca plugin check`, where Orca's CLI is available on the host.
+import { assert, test } from 'orca/testing'
+import { analyzeUsage } from './analyzer'
+import { collectSnapshot } from './collector'
+import { sampleReport, sampleSnapshot } from './fixtures'
+
+test('scores five dimensions and turns evidence into next actions', () => {
+  const report = sampleReport()
+  assert.ok(report.score >= 0 && report.score <= 100)
+  assert.equal(report.dimensions.length, 5)
+  assert.equal(
+    report.dimensions.reduce((sum, dimension) => sum + dimension.weight, 0),
+    100
+  )
+  const ids = report.recommendations.map((recommendation) => recommendation.id)
+  assert.ok(ids.includes('automation-failing'))
+  assert.ok(ids.includes('duplicate-agents'))
+  assert.ok(ids.includes('main-worktree-agents'))
+  assert.ok(ids.includes('status-hygiene'))
+  assert.ok(report.wins.length > 0)
+
+  const critical = report.recommendations.find((item) => item.id === 'automation-failing')
+  assert.equal(critical?.severity, 'critical')
+  assert.ok((critical?.detail ?? '').includes('Password Update'))
+})
+
+test('a tidier setup scores higher than the sample', () => {
+  const healthy = sampleSnapshot()
+  healthy.worktrees = healthy.worktrees
+    .filter((worktree) => ['w-otter', 'w-bream', 'w-iam'].includes(worktree.id))
+    .map((worktree) => ({
+      ...worktree,
+      comment: 'handoff note',
+      workspaceStatus: 'in-progress'
+    }))
+  healthy.agents = [
+    {
+      ...healthy.agents.find((agent) => agent.id === 'a-otter-1')!,
+      state: 'working'
+    }
+  ]
+  healthy.automations[0].runs = [
+    {
+      number: 13,
+      status: 'completed',
+      error: '',
+      errorCode: '',
+      output: '',
+      createdAt: healthy.generatedAt
+    }
+  ]
+  healthy.repos = healthy.repos.map((repo) => ({
+    ...repo,
+    setup: 'npm install',
+    archive: 'npm run clean'
+  }))
+  healthy.hosts = healthy.hosts.map((host) => ({ ...host, connected: true }))
+  healthy.mcp = [{ name: 'notion', enabledForNewWorkspaces: true, enabledWorkspaceCount: 2 }]
+
+  const report = analyzeUsage(healthy)
+  assert.ok(report.score > sampleReport().score, `${report.score} should beat ${sampleReport().score}`)
+  assert.equal(
+    report.recommendations.some((item) => item.id === 'automation-failing'),
+    false
+  )
+})
+
+test('collector maps Orca CLI payloads and survives one failing source', async () => {
+  const runner = async (args: readonly string[]): Promise<unknown> => {
+    const key = args.join(' ')
+    if (key === 'worktree ps') {
+      return {
+        worktrees: [
+          {
+            worktreeId: 'w1',
+            repo: 'demo',
+            displayName: 'feature',
+            path: '/tmp/demo-feature',
+            workspaceKind: 'git',
+            branch: 'refs/heads/feature',
+            status: 'working',
+            workspaceStatus: 'in-progress',
+            isMainWorktree: false,
+            liveTerminalCount: 2,
+            lastActivityAt: 100
+          }
+        ]
+      }
+    }
+    if (key === 'repo list') {
+      return {
+        repos: [
+          {
+            displayName: 'demo',
+            path: '/tmp/demo',
+            kind: 'git',
+            hookSettings: { scripts: { setup: 'npm ci', archive: '' } },
+            externalWorktreeVisibility: 'hide'
+          }
+        ]
+      }
+    }
+    if (key === 'agent list') {
+      return {
+        agents: [
+          {
+            orcaSessionId: 's1',
+            agent: 'dsh',
+            kind: 'terminal',
+            state: 'working',
+            title: 'Build it',
+            workspace: 'feature',
+            repo: 'demo',
+            hostId: 'local',
+            updatedAt: 100
+          }
+        ]
+      }
+    }
+    if (key === 'host list') {
+      return { hosts: [{ name: 'this machine', kind: 'local', connected: true }] }
+    }
+    if (key === 'automations list') {
+      return {
+        automations: [
+          {
+            id: 'a1',
+            name: 'Daily check',
+            agentId: 'dsh',
+            enabled: true,
+            rrule: 'FREQ=DAILY',
+            lastRunAt: 100
+          }
+        ]
+      }
+    }
+    if (key === 'automations runs --id a1 --limit 6') {
+      return {
+        runs: [
+          {
+            runNumber: 2,
+            status: 'dispatch_failed',
+            error: 'watch timed out',
+            outputSnapshot: { content: 'command not found: dsh' }
+          }
+        ]
+      }
+    }
+    if (key === 'plugin list') {
+      return {
+        plugins: [
+          {
+            pluginKey: 'local.demo',
+            name: 'Demo',
+            version: '0.1.0',
+            status: 'running',
+            isDev: true,
+            official: false,
+            bundled: false,
+            capabilities: ['storage:own']
+          }
+        ]
+      }
+    }
+    if (key === 'mcp list') {
+      return {
+        servers: [{ name: 'notion', enabledForNewWorkspaces: true, enabledWorkspaceCount: 1 }]
+      }
+    }
+    if (key === 'agent installed') {
+      return { agents: [{ id: 'dsh' }, { id: 'pi' }] }
+    }
+    throw new Error(`unexpected command: ${key}`)
+  }
+
+  const snapshot = await collectSnapshot(runner)
+  assert.equal(snapshot.worktrees.length, 1)
+  assert.equal(snapshot.worktrees[0].name, 'feature')
+  assert.equal(snapshot.worktrees[0].isMain, false)
+  assert.equal(snapshot.worktrees[0].liveTerminals, 2)
+  assert.equal(snapshot.repos[0].setup, 'npm ci')
+  assert.equal(snapshot.agents[0].agent, 'dsh')
+  assert.equal(snapshot.automations[0].runs[0].status, 'dispatch_failed')
+  assert.ok(snapshot.automations[0].runs[0].output.includes('command not found'))
+  assert.deepEqual(snapshot.installedAgents, ['dsh', 'pi'])
+  assert.deepEqual(snapshot.warnings, [])
+})
+
+test('collector reports a missing source as a warning', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    if (args[0] === 'worktree') throw new Error('orca not found')
+    return {}
+  })
+  assert.equal(snapshot.worktrees.length, 0)
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('工作区')))
+})
+
+test('worker serves the stored report without rescanning', async () => {
+  const { mockHost, mountWorker } = await import('orca/testing')
+  const main = await import('./worker')
+  const report = sampleReport()
+  const host = mockHost({ storage: { 'usage-report': report } })
+  const worker = await mountWorker(main, { host })
+  const answer = await worker.request('usage.get')
+  assert.equal(answer.score, report.score)
+  assert.deepEqual(answer.dimensions.map((dimension) => dimension.id), report.dimensions.map((dimension) => dimension.id))
+  await worker.deactivate()
+})
