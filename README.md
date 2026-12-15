@@ -19,20 +19,29 @@
 ## 开发与验证
 
 ```sh
-orca plugin validate .
-orca plugin test .
-orca plugin check .
-npx tsc -p .
+./scripts/check.sh
 ```
 
-`orca plugin check` 使用 `src/panel.check.ts` 里的固定报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在面板首次打开或点击“重新扫描”时执行。
+脚本依次执行 `orca plugin types .`、`orca plugin validate .`、`orca plugin test .`、`orca plugin check .` 和 TypeScript 检查。类型检查优先使用已安装的 `tsc`；没有时使用固定版本的 TypeScript，并把 npm 缓存放进系统临时目录，避免污染全局 npm 缓存。
 
-加载到自己的 Orca 并在侧边栏打开：
+`orca plugin check` 使用 `src/panel.check.ts` 里的固定报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在还没有缓存报告时首次打开，或点击“重新扫描”时执行。
+
+## 加载到 Orca
+
+首次加载 `trusted-worker` 插件需要审批。先拿到当前文件对应的 fingerprint：
 
 ```sh
-orca plugin dev load .
+orca plugin dev load . --json
+```
+
+确认输出里的授权范围后，用返回的 fingerprint 加载：
+
+```sh
+orca plugin dev load . --approve <fingerprint>
 orca plugin open local.usage-coach --panel usage-coach
 ```
+
+fingerprint 会随文件内容和访问权限变化；不要把它写死。
 
 开发时也可直接调用 worker：
 
@@ -46,7 +55,7 @@ orca plugin dev request . usage.refresh
 
 - `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list`、`agent installed` 采集快照；单个来源失败会进入 `warnings`。
 - `src/analyzer.ts`：纯函数评分与建议生成，不依赖 Orca API，可用固定快照测试。
-- `src/worker.ts`：注册 `usage.get` / `usage.refresh`，缓存并写入插件 storage。
+- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；优先读取插件 storage，没有报告时扫描，刷新时强制重新采集。
 - `src/panel.tsx`：评分、维度进度条、建议折叠项、值得表扬、关键信号。
 - `src/fixtures.ts`：测试与 `panel.check.ts` 的确定性样例。
 - `src/protocol.ts`：跨 worker/panel 的数据契约与 Orca 请求声明。

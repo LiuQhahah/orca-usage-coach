@@ -207,3 +207,25 @@ test('worker serves the stored report without rescanning', async () => {
   assert.deepEqual(answer.dimensions.map((dimension) => dimension.id), report.dimensions.map((dimension) => dimension.id))
   await worker.deactivate()
 })
+
+test('usage.refresh rescans, stores the report, and posts it to open panels', async () => {
+  const { mockHost, mountWorker } = await import('orca/testing')
+  const main = await import('./worker')
+  const host = mockHost({ storage: {} })
+  const worker = await mountWorker(
+    {
+      default: (orca: Parameters<typeof main.default>[0]) =>
+        main.default(orca, async () => sampleSnapshot())
+    },
+    { host }
+  )
+
+  const answer = await worker.request('usage.refresh')
+  assert.equal(answer.score, sampleReport().score)
+  assert.deepEqual(worker.posts, [
+    { event: 'usage.changed', payload: { report: answer } }
+  ])
+  assert.equal(host.data().storage['usage-report'] instanceof Object, true)
+  assert.equal((host.data().storage['usage-report'] as { score: number }).score, answer.score)
+  await worker.deactivate()
+})

@@ -3,10 +3,9 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
-import type { UsageReport } from './protocol'
+import type { UsageReport, UsageSnapshot } from './protocol'
 
 const REPORT_KEY = 'usage-report'
-
 
 function isReport(value: unknown): value is UsageReport {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -14,23 +13,28 @@ function isReport(value: unknown): value is UsageReport {
   return typeof report.score === 'number' && Array.isArray(report.dimensions)
 }
 
-async function scan(orca: OrcaWorkerApi): Promise<UsageReport> {
-  const snapshot = await collectSnapshot()
+type CollectSnapshot = () => Promise<UsageSnapshot>
+
+async function scan(orca: OrcaWorkerApi, collect: CollectSnapshot): Promise<UsageReport> {
+  const snapshot = await collect()
   const report = analyzeUsage(snapshot)
   await orca.storage.set(REPORT_KEY, report)
   return report
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+export default function activate(
+  orca: OrcaWorkerApi,
+  collect: CollectSnapshot = collectSnapshot
+): void {
   orca.panels.handle('usage.get', async () => {
     const stored = await orca.storage.get(REPORT_KEY)
     if (isReport(stored)) return stored
-    return scan(orca)
+    return scan(orca, collect)
   })
 
   orca.panels.handle('usage.refresh', async () => {
     try {
-      const report = await scan(orca)
+      const report = await scan(orca, collect)
       orca.panels.post('usage.changed', { report })
       return report
     } catch (error) {
