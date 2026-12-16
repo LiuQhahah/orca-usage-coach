@@ -5,7 +5,7 @@ import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
 import type { UsageReport, UsageSnapshot } from './protocol'
 
-const REPORT_KEY = 'usage-report'
+export const REPORT_KEY = 'usage-report'
 
 function isReport(value: unknown): value is UsageReport {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
