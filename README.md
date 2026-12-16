@@ -49,7 +49,7 @@ fingerprint 会随文件内容和访问权限变化；不要把它写死。
 orca plugin dev request . usage.refresh
 ```
 
-`orca plugin dev watch .` 会加载目录、打印日志与重载信息，Ctrl-C 卸载。
+`orca plugin dev watch .` 会加载目录、打印日志与重载信息。Ctrl-C 会卸载该插件，但仅当它在 watch 前尚未加载；若此前已加载，需再按一次 Ctrl-C 退出。
 
 ## 文件
 
@@ -63,5 +63,5 @@ orca plugin dev request . usage.refresh
 ## 注意
 
 - 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或 agent 会话涉及的仓库），不会被 84 个休眠仓库稀释。
-- 自动化失败会读取运行输出中的 `command not found: <agent>`，因此能直接把“agent 未安装/不在 PATH”这类原因说出来。
+- 自动化失败会逐个读取已启用自动化运行输出中的 `command not found: <agent>`，因此能直接把“agent 未安装/不在 PATH”这类原因说出来。
 - 报告里的分数会随着 Orca 状态变化；面板按钮会强制重新采集。若 CLI 暂时不可用，面板显示失败原因，不会用旧数据静默覆盖新结果。

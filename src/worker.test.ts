@@ -30,13 +30,13 @@ test('scores five dimensions and turns evidence into next actions', () => {
     100
   )
   const ids = report.recommendations.map((recommendation) => recommendation.id)
-  assert.ok(ids.includes('automation-failing'))
+  assert.ok(ids.includes('automation-failing-auto-1'))
   assert.ok(ids.includes('duplicate-agents'))
   assert.ok(ids.includes('main-worktree-agents'))
   assert.ok(ids.includes('status-hygiene'))
   assert.ok(report.wins.length > 0)
 
-  const critical = report.recommendations.find((item) => item.id === 'automation-failing')
+  const critical = report.recommendations.find((item) => item.id === 'automation-failing-auto-1')
   assert.equal(critical?.severity, 'critical')
   assert.ok((critical?.detail ?? '').includes('Password Update'))
 })
@@ -77,9 +77,42 @@ test('a tidier setup scores higher than the sample', () => {
   const report = analyzeUsage(healthy)
   assert.ok(report.score > sampleReport().score, `${report.score} should beat ${sampleReport().score}`)
   assert.equal(
-    report.recommendations.some((item) => item.id === 'automation-failing'),
+    report.recommendations.some((item) => item.id.startsWith('automation-failing')),
     false
   )
+})
+
+test('each failing automation gets its own recommendation and failure count', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.automations.push({
+    ...snapshot.automations[0],
+    id: 'auto-2',
+    name: 'Second failing check',
+    agentId: 'pi',
+    runs: [
+      {
+        number: 1,
+        status: 'dispatch_failed',
+        error: 'boom',
+        errorCode: 'dispatch_failed',
+        output: 'command not found: pi',
+        createdAt: snapshot.generatedAt
+      }
+    ]
+  })
+
+  const report = analyzeUsage(snapshot)
+  const first = report.recommendations.find((item) => item.id === 'automation-failing-auto-1')
+  const second = report.recommendations.find((item) => item.id === 'automation-failing-auto-2')
+  assert.ok(first)
+  assert.ok(second)
+  assert.equal(first?.severity, 'critical')
+  assert.equal(second?.severity, 'high')
+  assert.ok((first?.detail ?? '').includes('2 次失败'))
+  assert.ok(!(first?.detail ?? '').includes('Second failing check'))
+  assert.ok((second?.detail ?? '').includes('1 次失败'))
+  assert.ok((second?.detail ?? '').includes('Second failing check'))
+  assert.ok(!(second?.detail ?? '').includes('Password Update'))
 })
 
 test('collector maps Orca CLI payloads and survives one failing source', async () => {
