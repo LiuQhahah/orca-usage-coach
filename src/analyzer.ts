@@ -311,21 +311,21 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
   const recommendations: Recommendation[] = []
 
-  if (failingEnabled.length > 0) {
-    const first = failingEnabled[0]
-    const failed = first.runs.filter((run) => isFailed(run)).slice(0, 2)
-    const missing = first.agentId && first.runs.some((run) =>
-      run.output.toLowerCase().includes(`command not found: ${first.agentId.toLowerCase()}`)
+  for (const automation of failingEnabled) {
+    const failed = automation.runs.filter((run) => isFailed(run))
+    const missing = automation.agentId && automation.runs.some((run) =>
+      run.output.toLowerCase().includes(`command not found: ${automation.agentId.toLowerCase()}`)
     )
     recommendations.push({
-      id: 'automation-failing',
-      severity: failedRuns.length >= 2 ? 'critical' : 'high',
+      id: `automation-failing-${automation.id}`,
+      severity: failed.length >= 2 ? 'critical' : 'high',
       dimension: 'automations',
-      title: '修复已启用自动化的重复失败',
-      detail: `自动化「${first.name}」已启用，但最近有 ${failedRuns.length} 次失败（${failed
+      title: `修复已启用自动化「${automation.name}」的失败`,
+      detail: `自动化「${automation.name}」已启用，但最近有 ${failed.length} 次失败（${failed
+        .slice(0, 2)
         .map((run) => runError(run))
-        .join('；')}）。${missing ? `日志显示当前环境找不到 ${first.agentId} 命令。` : ''}`,
-      action: `确认 ${first.agentId || '目标 agent'} 的 CLI 已安装并在 PATH 中；或在 Orca 里把该自动化的 agent 改为已安装的 dsh/pi，再执行 orca automations run ${first.id} 手动验证。`
+        .join('；')}）。${missing ? `日志显示当前环境找不到 ${automation.agentId} 命令。` : ''}`,
+      action: `确认 ${automation.agentId || '目标 agent'} 的 CLI 已安装并在 PATH 中；或在 Orca 里把该自动化的 agent 改为已安装的 dsh/pi，再执行 orca automations run ${automation.id} 手动验证。`
     })
   }
 
