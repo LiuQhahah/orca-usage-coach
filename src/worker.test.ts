@@ -38,13 +38,13 @@ test('scores five dimensions and turns evidence into next actions', () => {
 
   const critical = report.recommendations.find((item) => item.id === 'automation-failing-auto-1')
   assert.equal(critical?.severity, 'critical')
-  assert.ok((critical?.detail ?? '').includes('Password Update'))
+  assert.ok((critical?.detail ?? '').includes('Nightly dependency check'))
 })
 
 test('a tidier setup scores higher than the sample', () => {
   const healthy = sampleSnapshot()
   healthy.worktrees = healthy.worktrees
-    .filter((worktree) => ['w-otter', 'w-bream', 'w-iam'].includes(worktree.id))
+    .filter((worktree) => ['w-cedar', 'w-maple', 'w-docs'].includes(worktree.id))
     .map((worktree) => ({
       ...worktree,
       comment: 'handoff note',
@@ -52,7 +52,7 @@ test('a tidier setup scores higher than the sample', () => {
     }))
   healthy.agents = [
     {
-      ...healthy.agents.find((agent) => agent.id === 'a-otter-1')!,
+      ...healthy.agents.find((agent) => agent.id === 'a-cedar-1')!,
       state: 'working'
     }
   ]
@@ -112,7 +112,7 @@ test('each failing automation gets its own recommendation and failure count', ()
   assert.ok(!(first?.detail ?? '').includes('Second failing check'))
   assert.ok((second?.detail ?? '').includes('1 次失败'))
   assert.ok((second?.detail ?? '').includes('Second failing check'))
-  assert.ok(!(second?.detail ?? '').includes('Password Update'))
+  assert.ok(!(second?.detail ?? '').includes('Nightly dependency check'))
 })
 
 test('collector maps Orca CLI payloads and survives one failing source', async () => {

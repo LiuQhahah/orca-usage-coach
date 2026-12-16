@@ -1,67 +1,99 @@
 # Orca Usage Coach
 
-一个 Orca 插件（`local.usage-coach`）：读取本机 Orca 的使用状态，给出 0–100 分、五个维度的评分、值得表扬的做法，以及按优先级排序的改进建议。
+[中文](README.zh-CN.md)
 
-数据只在本机通过 `orca` CLI 读取，最后一次报告保存在插件自己的 `storage` 里；不发送到任何外部服务。
+An Orca plugin that reads your local Orca usage, scores five dimensions on a 0–100 scale, points out what is going well, and ranks concrete improvements.
 
-## 它看什么
+Data stays on your machine: everything is read through the local `orca` CLI and the latest report is stored in the plugin's own storage. No external service is contacted.
 
-| 维度 | 权重 | 信号 |
+## Install
+
+Requires Orca >= 1.4.247.
+
+```sh
+orca plugin install LiuQhahah/orca-usage-coach --json
+```
+
+Plugins that run code (this one is `trusted-worker`) require approval. The first install exits with code 3 and prints a fingerprint. Review the requested permissions, then approve the printed fingerprint:
+
+```sh
+orca plugin install LiuQhahah/orca-usage-coach --approve <fingerprint> --json
+```
+
+The install result reports the installed plugin key (`<publisher>.usage-coach`). Open the panel:
+
+```sh
+orca plugin open <plugin-key> --panel usage-coach
+```
+
+With no version specified, Orca installs the newest `vX.Y.Z` tag (or the default branch if there is none). To pin a version:
+
+```sh
+orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
+```
+
+## What it looks at
+
+| Dimension | Weight | Signals |
 | --- | --- | --- |
-| 工作区隔离 | 25% | 非 main 工作区、main 上的 agent、同一工作区的并行会话、状态与评论 |
-| Agent 协作 | 20% | 会话数、working/waiting/blocked、agent 类型、同一工作区并发写者 |
-| 自动化可靠性 | 20% | 启用的自动化、最近失败次数、失败日志（例如 `command not found`） |
-| 配置与集成 | 15% | 常用仓库的 setup/archive hook、远程主机连接、MCP 启用情况、插件 |
-| 日常整理 | 20% | 7 天无活动的非 main 工作区、inactive 未清理、评论覆盖率、终端数量 |
+| Workspace isolation | 25% | non-main worktrees, agents on main, parallel sessions in one workspace, status and comments |
+| Agent collaboration | 20% | session count, working/waiting/blocked, agent types, concurrent writers in one workspace |
+| Automation reliability | 20% | enabled automations, recent failures, failure output (for example `command not found`) |
+| Configuration & integration | 15% | setup/archive hooks on repos in active use, remote host connections, MCP enablement, plugins |
+| Daily tidiness | 20% | non-main worktrees idle for 7 days, inactive worktrees left behind, comment coverage, terminal count |
 
-评分是**改进提示**而不是审计结论：它偏好可复现的隔离、可靠自动化和整洁的交接，不奖励单纯“开了更多终端”。
+The score is a **nudge, not an audit**: it rewards reproducible isolation, reliable automation, and clean handoffs, not simply opening more terminals.
 
-## 开发与验证
+## Development
 
 ```sh
 ./scripts/check.sh
 ```
 
-脚本依次执行 `orca plugin types .`、`orca plugin validate .`、`orca plugin test .`、`orca plugin check .` 和 TypeScript 检查。类型检查优先使用已安装的 `tsc`；没有时使用固定版本的 TypeScript，并把 npm 缓存放进系统临时目录，避免污染全局 npm 缓存。
+The script runs `orca plugin types .`, `orca plugin validate .`, `orca plugin test .`, `orca plugin check .` and a TypeScript check. For TypeScript it uses an installed `tsc` when available; otherwise it uses a pinned TypeScript version through `npx`, with the npm cache under the system temporary directory so the global npm cache is not touched.
 
-`orca plugin check` 使用 `src/panel.check.ts` 里的固定报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在还没有缓存报告时首次打开，或点击“重新扫描”时执行。
+`orca plugin check` renders the panel with the fixed report in `src/panel.check.ts` and does not depend on the live CLI. The real data path runs when the worker opens the panel without a cached report, or when you click **Rescan**.
 
-## 加载到 Orca
+## Load locally in Orca
 
-首次加载 `trusted-worker` 插件需要审批。先拿到当前文件对应的 fingerprint：
+Loading a `trusted-worker` plugin for the first time needs approval. First get the fingerprint for the current files:
 
 ```sh
 orca plugin dev load . --json
 ```
 
-确认输出里的授权范围后，用返回的 fingerprint 加载：
+Review the permissions in the output, then load with the returned fingerprint:
 
 ```sh
 orca plugin dev load . --approve <fingerprint>
 orca plugin open local.usage-coach --panel usage-coach
 ```
 
-fingerprint 会随文件内容和访问权限变化；不要把它写死。
+The fingerprint changes with file contents and requested permissions; do not hard-code it.
 
-开发时也可直接调用 worker：
+During development you can call the worker directly:
 
 ```sh
 orca plugin dev request . usage.refresh
 ```
 
-`orca plugin dev watch .` 会加载目录、打印日志与重载信息。Ctrl-C 会卸载该插件，但仅当它在 watch 前尚未加载；若此前已加载，需再按一次 Ctrl-C 退出。
+`orca plugin dev watch .` loads the directory and prints logs and reload events. Ctrl-C unloads the plugin, but only if it was not loaded before watch started; if it was already loaded, press Ctrl-C again to exit.
 
-## 文件
+## Files
 
-- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list`、`agent installed` 采集快照；单个来源失败会进入 `warnings`。
-- `src/analyzer.ts`：纯函数评分与建议生成，不依赖 Orca API，可用固定快照测试。
-- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；优先读取插件 storage，没有报告时扫描，刷新时强制重新采集。
-- `src/panel.tsx`：评分、维度进度条、建议折叠项、值得表扬、关键信号。
-- `src/fixtures.ts`：测试与 `panel.check.ts` 的确定性样例。
-- `src/protocol.ts`：跨 worker/panel 的数据契约与 Orca 请求声明。
+- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, `mcp list`, and `agent installed`; a failing source becomes a warning.
+- `src/analyzer.ts`: pure scoring and advice; no Orca API dependency, testable with fixed snapshots.
+- `src/worker.ts`: registers `usage.get` / `usage.refresh`; reads the cached report from plugin storage, scans when absent, and always rescans on refresh.
+- `src/panel.tsx`: score, dimension bars, collapsible recommendations, wins, and key signals.
+- `src/fixtures.ts`: deterministic sample data for tests and `panel.check.ts`.
+- `src/protocol.ts`: shared worker/panel data contract and Orca request declarations.
 
-## 注意
+## Notes
 
-- 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或 agent 会话涉及的仓库），不会被 84 个休眠仓库稀释。
-- 自动化失败会逐个读取已启用自动化运行输出中的 `command not found: <agent>`，因此能直接把“agent 未安装/不在 PATH”这类原因说出来。
-- 报告里的分数会随着 Orca 状态变化；面板按钮会强制重新采集。若 CLI 暂时不可用，面板显示失败原因，不会用旧数据静默覆盖新结果。
+- Setup/archive script coverage counts only repos in active use (non-main git worktrees or repos with agent sessions), so it is not diluted by dormant repositories.
+- For each enabled automation, the run output is checked for `command not found: <agent>`, so the report can name "agent missing / not on PATH" directly.
+- Scores change with Orca state; the panel button forces a fresh scan. If the CLI is temporarily unavailable, the panel shows the failure instead of silently overwriting new results with stale data.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

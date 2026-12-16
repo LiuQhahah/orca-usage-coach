@@ -4,6 +4,12 @@
   "name": "Orca Usage Coach",
   "version": "0.1.0",
   "description": "Inspect Orca usage, score five dimensions, and suggest concrete improvements.",
+  "author": {
+    "name": "LiuQhahah",
+    "url": "https://github.com/LiuQhahah"
+  },
+  "repository": "https://github.com/LiuQhahah/orca-usage-coach",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.247"
   },

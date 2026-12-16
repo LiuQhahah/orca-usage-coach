@@ -48,33 +48,33 @@ export function sampleSnapshot(): UsageSnapshot {
     generatedAt: NOW,
     worktrees: [
       worktree({
-        id: 'w-dwell',
-        repo: 'Dwell',
-        name: 'Dwell',
+        id: 'w-atlas',
+        repo: 'Atlas',
+        name: 'Atlas',
         isMain: true,
         status: 'working',
         liveTerminals: 3
       }),
       worktree({
-        id: 'w-otter',
-        repo: 'greptimedb',
-        name: 'otter',
-        branch: 'refs/heads/LiuQhahah/otter',
+        id: 'w-cedar',
+        repo: 'metrics-db',
+        name: 'cedar',
+        branch: 'refs/heads/feature/cedar',
         status: 'working',
         liveTerminals: 2
       }),
       worktree({
-        id: 'w-bream',
-        repo: 'work-dashboard',
-        name: 'bream',
-        branch: 'refs/heads/qiang-liu_tmemu/bream'
+        id: 'w-maple',
+        repo: 'dashboard-web',
+        name: 'maple',
+        branch: 'refs/heads/feature/maple'
       }),
       worktree({
-        id: 'w-iam',
-        repo: 'iam',
-        name: 'iam workspace',
+        id: 'w-docs',
+        repo: 'docs',
+        name: 'docs workspace',
         kind: 'folder-workspace',
-        path: '/tmp/iam',
+        path: '/tmp/docs',
         branch: ''
       }),
       worktree({
@@ -104,21 +104,21 @@ export function sampleSnapshot(): UsageSnapshot {
       })
     ],
     agents: [
-      agent({ id: 'a-dwell', workspace: 'Dwell', repo: 'Dwell', state: 'waiting' }),
-      agent({ id: 'a-otter-1', workspace: 'otter', repo: 'greptimedb', state: 'working' }),
-      agent({ id: 'a-otter-2', workspace: 'otter', repo: 'greptimedb', state: 'done' }),
-      agent({ id: 'a-bream', workspace: 'bream', repo: 'work-dashboard', state: 'done' }),
-      agent({ id: 'a-iam', workspace: 'iam workspace', state: 'working' }),
+      agent({ id: 'a-atlas', workspace: 'Atlas', repo: 'Atlas', state: 'waiting' }),
+      agent({ id: 'a-cedar-1', workspace: 'cedar', repo: 'metrics-db', state: 'working' }),
+      agent({ id: 'a-cedar-2', workspace: 'cedar', repo: 'metrics-db', state: 'done' }),
+      agent({ id: 'a-maple', workspace: 'maple', repo: 'dashboard-web', state: 'done' }),
+      agent({ id: 'a-docs', workspace: 'docs workspace', state: 'working' }),
       agent({ id: 'a-pi', workspace: 'Spec drafting', agent: 'pi', kind: 'chat', state: 'done' })
     ],
     automations: [
       {
         id: 'auto-1',
-        name: 'Password Update 每日巡检',
+        name: 'Nightly dependency check',
         agentId: 'claude',
         enabled: true,
         workspaceMode: 'existing',
-        workspace: 'iam/docs',
+        workspace: 'docs workspace',
         rrule: 'FREQ=DAILY;BYHOUR=10;BYMINUTE=10',
         lastRunAt: NOW,
         runs: [
@@ -151,32 +151,32 @@ export function sampleSnapshot(): UsageSnapshot {
     ],
     repos: [
       {
-        name: 'Dwell',
-        path: '/tmp/Dwell',
+        name: 'Atlas',
+        path: '/tmp/Atlas',
         kind: 'git',
         setup: 'npm install',
         archive: '',
         visibility: 'hide'
       },
       {
-        name: 'greptimedb',
-        path: '/tmp/greptimedb',
+        name: 'metrics-db',
+        path: '/tmp/metrics-db',
         kind: 'git',
         setup: '',
         archive: '',
         visibility: 'hide'
       },
       {
-        name: 'work-dashboard',
-        path: '/tmp/work-dashboard',
+        name: 'dashboard-web',
+        path: '/tmp/dashboard-web',
         kind: 'git',
         setup: '',
         archive: '',
         visibility: 'hide'
       },
       {
-        name: 'iam',
-        path: '/tmp/iam',
+        name: 'docs',
+        path: '/tmp/docs',
         kind: 'git',
         setup: '',
         archive: '',
@@ -185,8 +185,8 @@ export function sampleSnapshot(): UsageSnapshot {
     ],
     hosts: [
       { name: 'this machine', kind: 'local', connected: true },
-      { name: 'tgu', kind: 'ssh', connected: false },
-      { name: 'rius', kind: 'ssh', connected: false }
+      { name: 'build-host', kind: 'ssh', connected: false },
+      { name: 'gpu-host', kind: 'ssh', connected: false }
     ],
     plugins: [
       {
@@ -200,8 +200,8 @@ export function sampleSnapshot(): UsageSnapshot {
         capabilities: 0
       },
       {
-        key: 'local.work-dashboard',
-        name: 'Work Dashboard',
+        key: 'local.workbench',
+        name: 'Workbench',
         version: '0.1.1',
         status: 'idle',
         isDev: true,
