@@ -1,9 +1,25 @@
-// Runs the pure analyzer and collector against deterministic fixtures. The real worker handler
-// is exercised by `orca plugin check`, where Orca's CLI is available on the host.
+// Runs the pure analyzer and collector tests and the worker handler tests against deterministic
+// fixtures. `orca plugin check` renders the panel with seeded storage.
 import { assert, test } from 'orca/testing'
+import type { JsonValue } from 'orca'
+import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
 import { sampleReport, sampleSnapshot } from './fixtures'
+import type { UsageSnapshot } from './protocol'
+
+async function mountWith(
+  collect: () => Promise<UsageSnapshot>,
+  storage: Record<string, JsonValue> = {}
+) {
+  const { mockHost, mountWorker } = await import('orca/testing')
+  const main = await import('./worker')
+  const host = mockHost({ storage })
+  return mountWorker(
+    { default: (orca: OrcaWorkerApi) => main.default(orca, collect) },
+    { host }
+  )
+}
 
 test('scores five dimensions and turns evidence into next actions', () => {
   const report = sampleReport()
@@ -14,13 +30,13 @@ test('scores five dimensions and turns evidence into next actions', () => {
     100
   )
   const ids = report.recommendations.map((recommendation) => recommendation.id)
-  assert.ok(ids.includes('automation-failing'))
+  assert.ok(ids.includes('automation-failing-auto-1'))
   assert.ok(ids.includes('duplicate-agents'))
   assert.ok(ids.includes('main-worktree-agents'))
   assert.ok(ids.includes('status-hygiene'))
   assert.ok(report.wins.length > 0)
 
-  const critical = report.recommendations.find((item) => item.id === 'automation-failing')
+  const critical = report.recommendations.find((item) => item.id === 'automation-failing-auto-1')
   assert.equal(critical?.severity, 'critical')
   assert.ok((critical?.detail ?? '').includes('Password Update'))
 })
@@ -61,9 +77,42 @@ test('a tidier setup scores higher than the sample', () => {
   const report = analyzeUsage(healthy)
   assert.ok(report.score > sampleReport().score, `${report.score} should beat ${sampleReport().score}`)
   assert.equal(
-    report.recommendations.some((item) => item.id === 'automation-failing'),
+    report.recommendations.some((item) => item.id.startsWith('automation-failing')),
     false
   )
+})
+
+test('each failing automation gets its own recommendation and failure count', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.automations.push({
+    ...snapshot.automations[0],
+    id: 'auto-2',
+    name: 'Second failing check',
+    agentId: 'pi',
+    runs: [
+      {
+        number: 1,
+        status: 'dispatch_failed',
+        error: 'boom',
+        errorCode: 'dispatch_failed',
+        output: 'command not found: pi',
+        createdAt: snapshot.generatedAt
+      }
+    ]
+  })
+
+  const report = analyzeUsage(snapshot)
+  const first = report.recommendations.find((item) => item.id === 'automation-failing-auto-1')
+  const second = report.recommendations.find((item) => item.id === 'automation-failing-auto-2')
+  assert.ok(first)
+  assert.ok(second)
+  assert.equal(first?.severity, 'critical')
+  assert.equal(second?.severity, 'high')
+  assert.ok((first?.detail ?? '').includes('2 次失败'))
+  assert.ok(!(first?.detail ?? '').includes('Second failing check'))
+  assert.ok((second?.detail ?? '').includes('1 次失败'))
+  assert.ok((second?.detail ?? '').includes('Second failing check'))
+  assert.ok(!(second?.detail ?? '').includes('Password Update'))
 })
 
 test('collector maps Orca CLI payloads and survives one failing source', async () => {
@@ -197,13 +246,51 @@ test('collector reports a missing source as a warning', async () => {
 })
 
 test('worker serves the stored report without rescanning', async () => {
-  const { mockHost, mountWorker } = await import('orca/testing')
   const main = await import('./worker')
   const report = sampleReport()
-  const host = mockHost({ storage: { 'usage-report': report } })
-  const worker = await mountWorker(main, { host })
+  let scans = 0
+  const worker = await mountWith(
+    async () => {
+      scans += 1
+      return sampleSnapshot()
+    },
+    { [main.REPORT_KEY]: report }
+  )
   const answer = await worker.request('usage.get')
+  assert.equal(scans, 0)
   assert.equal(answer.score, report.score)
   assert.deepEqual(answer.dimensions.map((dimension) => dimension.id), report.dimensions.map((dimension) => dimension.id))
+  await worker.deactivate()
+})
+
+test('usage.get scans and stores a report when storage is empty', async () => {
+  let scans = 0
+  const worker = await mountWith(async () => {
+    scans += 1
+    return sampleSnapshot()
+  })
+  const answer = await worker.request('usage.get')
+  assert.equal(scans, 1)
+  assert.equal(answer.score, sampleReport().score)
+  const second = await worker.request('usage.get')
+  assert.equal(scans, 1)
+  assert.equal(second.score, answer.score)
+  await worker.deactivate()
+})
+
+test('usage.refresh rescans, replaces the stored report, and posts it to open panels', async () => {
+  const main = await import('./worker')
+  const stale = { ...sampleReport(), score: 0 }
+  const worker = await mountWith(async () => sampleSnapshot(), {
+    [main.REPORT_KEY]: stale
+  })
+  const answer = await worker.request('usage.refresh')
+  assert.equal(answer.score, sampleReport().score)
+  assert.notEqual(answer.score, stale.score)
+  assert.deepEqual(worker.posts, [
+    { event: 'usage.changed', payload: { report: answer } }
+  ])
+  const persisted = await worker.request('usage.get')
+  assert.equal(persisted.score, answer.score)
   await worker.deactivate()
 })
