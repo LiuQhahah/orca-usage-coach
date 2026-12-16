@@ -11,10 +11,12 @@ orca plugin test .
 orca plugin check .
 
 if command -v tsc >/dev/null 2>&1; then
-  tsc -p .
+  set -- tsc
 else
   cache_root="${TMPDIR:-/tmp}/orca-usage-coach-npm"
   mkdir -p "$cache_root/cache" "$cache_root/logs"
-  npm_config_cache="$cache_root/cache" npm_config_logs_dir="$cache_root/logs" \
-    npx --yes -p typescript@5.9.3 tsc -p .
+  export npm_config_cache="$cache_root/cache"
+  export npm_config_logs_dir="$cache_root/logs"
+  set -- npx --yes -p typescript@5.9.3 tsc
 fi
+"$@" -p .
