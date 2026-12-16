@@ -13,6 +13,8 @@ orca plugin check .
 if command -v tsc >/dev/null 2>&1; then
   set -- tsc
 else
+  # npx in this workspace cannot write ~/.npm (sandbox denies it and the error
+  # misleadingly suggests chown); keep npm's cache and logs under TMPDIR.
   cache_root="${TMPDIR:-/tmp}/orca-usage-coach-npm"
   mkdir -p "$cache_root/cache" "$cache_root/logs"
   export npm_config_cache="$cache_root/cache"
