@@ -519,11 +519,11 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
           }
           runs.push(...parsedRuns)
           const next = pageRecord?.nextCursor
-          if (next !== undefined && typeof next !== 'string') {
+          if (next === undefined || next === null || next === '') break
+          if (typeof next !== 'string') {
             runIssues.push(`${name}：分页游标格式异常，已停止翻页`)
             break
           }
-          if (typeof next !== 'string' || next === '') break
           if (seenCursors.has(next)) {
             runIssues.push(`${name}：运行记录分页游标重复，已停止翻页`)
             break

@@ -709,7 +709,8 @@ test('collector follows automation run pagination until nextCursor is exhausted'
     }
     if (key === 'automations runs --id a1 --limit 100 --cursor page-2') {
       return {
-        runs: [{ runNumber: 0, status: 'dispatch_failed', error: 'older', createdAt: 0 }]
+        runs: [{ runNumber: 0, status: 'dispatch_failed', error: 'older', createdAt: 0 }],
+        nextCursor: null
       }
     }
     if (key === 'worktree ps --limit 10000') return { worktrees: [] }
