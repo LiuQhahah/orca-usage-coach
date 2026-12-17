@@ -37,7 +37,7 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 | Dimension | Weight | Signals |
 | --- | --- | --- |
 | Workspace isolation | 25% | non-main worktrees, active agent sessions on main, parallel active sessions in one workspace |
-| Agent collaboration | 20% | active vs historical sessions, working/waiting/blocked states, agent types |
+| Agent collaboration | 20% | active vs historical sessions, working/waiting/blocked states |
 | Automation reliability | 20% | enabled automations, per-automation failed runs, failure output (for example `command not found`) |
 | Configuration & integration | 15% | setup/archive hooks on repos in active use, remote host connections, MCP enablement |
 | Daily tidiness | 20% | non-main worktrees idle for 7 days, inactive worktrees left behind, status/comment coverage, terminal count |
@@ -87,7 +87,7 @@ orca plugin dev request . usage.refresh
 
 ## Files
 
-- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, `mcp list`, and `agent installed`. Every source gets coverage (`ok` / `partial` / `failed`); truncated pages and omitted hosts are recorded. Agent sessions embedded in worktree rows are merged with `agent list` so sessions outside the current host's agent list are not silently lost.
+- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, and `mcp list`. Every source gets coverage (`ok` / `partial` / `failed`); truncated pages and omitted hosts are recorded. Agent sessions embedded in worktree rows are merged with `agent list` so sessions outside the current host's agent list are not silently lost.
 - `src/analyzer.ts`: pure scoring and advice; no Orca API dependency, testable with fixed snapshots.
 - `src/worker.ts`: registers `usage.get` / `usage.refresh`; reads the cached report from plugin storage only when its schema is current, scans when absent, and always rescans on refresh.
 - `src/panel.tsx`: score or data-gap state, dimension bars with deductions, collapsible recommendations, wins, and key signals.
@@ -96,7 +96,7 @@ orca plugin dev request . usage.refresh
 
 ## Notes
 
-- Setup/archive script coverage counts only repos in active use (non-main git worktrees or repos with agent sessions), so it is not diluted by dormant repositories.
+- Setup/archive script coverage counts only repos in active use (non-main git worktrees or repos with active agent sessions), so it is not diluted by dormant repositories.
 - Failing automations use each automation's own run list; the report can name "agent missing / not on PATH" when that automation's output contains `command not found: <agent>`.
 - Cleanup advice starts with `orca workspace cleanup preview --json`; the preview decides what Orca would actually remove, so the report does not assume every inactive worktree is removable.
 - Scores change with Orca state; the panel button forces a fresh scan. If the CLI is temporarily unavailable, the panel shows the failure instead of silently overwriting new results with stale data.

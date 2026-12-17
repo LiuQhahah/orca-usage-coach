@@ -240,6 +240,10 @@ export default function Panel() {
             ))}
           </Stack>
         </Stack>
+      ) : current.score === null ? (
+        <Callout tone="warning" title="暂不评分">
+          数据不足或不完整，先处理下方提示。
+        </Callout>
       ) : (
         <Callout tone="success" title="没有发现明显问题">
           当前使用方式很健康，继续保持。

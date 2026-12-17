@@ -220,7 +220,6 @@ export function sampleSnapshot(): UsageSnapshot {
         enabledWorkspaceCount: 0
       }
     ],
-    installedAgents: ['dsh', 'pi', 'codex'],
     coverage: [
       { id: 'worktrees', label: '工作区', status: 'ok', detail: '' },
       { id: 'agents', label: 'Agent 会话', status: 'ok', detail: '' },
@@ -229,8 +228,7 @@ export function sampleSnapshot(): UsageSnapshot {
       { id: 'repos', label: '仓库', status: 'ok', detail: '' },
       { id: 'hosts', label: '主机', status: 'ok', detail: '' },
       { id: 'plugins', label: '插件', status: 'ok', detail: '' },
-      { id: 'mcp', label: 'MCP', status: 'ok', detail: '' },
-      { id: 'installed', label: '已安装 Agent', status: 'ok', detail: '' }
+      { id: 'mcp', label: 'MCP', status: 'ok', detail: '' }
     ],
     warnings: []
   }
