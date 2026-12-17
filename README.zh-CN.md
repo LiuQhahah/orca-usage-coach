@@ -45,7 +45,7 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 ## 评分方式
 
 - 每个维度从 100 分开始，只在快照里出现对应信号时扣分；面板会在维度卡片下列出这些扣分项。
-- 总分是五个维度的加权和。每条建议会给出预计可改善的综合分，并按影响排序。
+- 总分是五个维度的加权和。每条建议会给出按“移除这条扣分项”重算得到的准确综合分增量（该维度已到下限时为 0），并按影响排序。
 - 读取失败或不完整的数据源（CLI 输出缺失、结果截断、主机未覆盖）会在报告里单独标出。只要有维度缺少可信数据，总分就暂不给出（`NA`），依赖该数据的建议也不会生成。
 - 完全没有可评估的 Orca 使用数据时标记为 `insufficient`，而不是给低分。旧 schema 的缓存报告会重新扫描。
 - 评分是**改进提示**而不是审计结论：它偏好可复现的隔离、可靠自动化和整洁的交接，不奖励单纯“开了更多终端”。
@@ -87,9 +87,9 @@ orca plugin dev request . usage.refresh
 
 ## 文件
 
-- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list` 采集快照。每个来源都有 `ok` / `partial` / `failed` 覆盖状态；结果截断和主机未覆盖会被记录。自动化运行历史按 `nextCursor` 翻页直到取完，并设置页数上限。worktree 行里内嵌的 agent 会话会和 `agent list` 合并，避免当前主机列表之外的会话被静默丢掉。
+- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list` 采集快照。每个来源都有 `ok` / `partial` / `failed` 覆盖状态；返回结构异常、无法解析的记录、结果截断和主机未覆盖都会被记录。自动化运行历史按 `nextCursor` 翻页直到取完，并设置页数上限。worktree 行里内嵌的 agent 会话会和 `agent list` 合并，避免当前主机列表之外的会话被静默丢掉。
 - `src/analyzer.ts`：纯函数评分与建议生成，不依赖 Orca API，可用固定快照测试。
-- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；只在缓存报告的 schema 与当前版本一致时读取，缺少报告时扫描，刷新时强制重新采集。
+- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；只在缓存报告的 schema 与结构都与当前版本一致时读取，缺少报告时扫描，刷新时强制重新采集。
 - `src/panel.tsx`：评分或数据缺口状态、带扣分项的维度条、建议折叠项、值得表扬、关键信号。
 - `src/fixtures.ts`：测试与 `panel.check.ts` 的确定性样例。
 - `src/protocol.ts`：跨 worker/panel 的数据契约与 Orca 请求声明。

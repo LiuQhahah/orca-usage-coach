@@ -45,7 +45,7 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 ## How scoring works
 
 - Each dimension starts at 100. A rule deducts points only when its signal is present in the snapshot; the panel lists those deductions under the dimension.
-- The total is the weighted sum of dimension scores. Recommendations carry the overall points they are expected to recover, and are ranked by that impact.
+- The total is the weighted sum of dimension scores. Recommendations carry the exact overall points recovered by removing that finding (0 when the dimension is already at its floor), and are ranked by that impact.
 - A failed or incomplete source (missing CLI output, a truncated page, omitted hosts) is marked in the report. If any dimension has no trustworthy data, the total score is withheld (`NA`) and recommendations that depend on that data are suppressed.
 - A report with no usable Orca usage is `insufficient`, not a low score. A stored report created by an older report schema is rescanned.
 - The score is a **nudge, not an audit**: it rewards reproducible isolation, reliable automation, and clean handoffs, not simply opening more terminals.
@@ -87,9 +87,9 @@ orca plugin dev request . usage.refresh
 
 ## Files
 
-- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, and `mcp list`. Every source gets coverage (`ok` / `partial` / `failed`); truncated pages and omitted hosts are recorded. Automation run history follows `nextCursor` until it is exhausted, with a bounded page cap. Agent sessions embedded in worktree rows are merged with `agent list` so sessions outside the current host's agent list are not silently lost.
+- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, and `mcp list`. Every source gets coverage (`ok` / `partial` / `failed`); malformed payloads, unparseable rows, truncated pages, and omitted hosts are recorded. Automation run history follows `nextCursor` until it is exhausted, with a bounded page cap. Agent sessions embedded in worktree rows are merged with `agent list` so sessions outside the current host's agent list are not silently lost.
 - `src/analyzer.ts`: pure scoring and advice; no Orca API dependency, testable with fixed snapshots.
-- `src/worker.ts`: registers `usage.get` / `usage.refresh`; reads the cached report from plugin storage only when its schema is current, scans when absent, and always rescans on refresh.
+- `src/worker.ts`: registers `usage.get` / `usage.refresh`; reads the cached report from plugin storage only when its schema and structure are current, scans when absent, and always rescans on refresh.
 - `src/panel.tsx`: score or data-gap state, dimension bars with deductions, collapsible recommendations, wins, and key signals.
 - `src/fixtures.ts`: deterministic sample data for tests and `panel.check.ts`.
 - `src/protocol.ts`: shared worker/panel data contract and Orca request declarations.

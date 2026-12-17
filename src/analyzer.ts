@@ -107,6 +107,58 @@ function pointsFor(
   )
 }
 
+function overallScore(dimensions: Dimension[]): number | null {
+  if (!dimensions.every((dimension) => dimension.score !== null)) return null
+  return Math.round(
+    dimensions.reduce(
+      (sum, dimension) => sum + (dimension.score ?? 0) * dimension.weight,
+      0
+    ) / 100
+  )
+}
+
+function recommendationFindingIds(id: string): readonly DeductionId[] {
+  if (id.startsWith('automation-failing-')) {
+    return [`automation-failure-${id.slice('automation-failing-'.length)}` as DeductionId]
+  }
+  switch (id) {
+    case DEDUCTION_IDS.automationNone:
+      return [DEDUCTION_IDS.automationNone]
+    case 'agent-no-active':
+      return [DEDUCTION_IDS.noActiveAgents]
+    case 'agent-blocked':
+      return [DEDUCTION_IDS.blockedAgents]
+    case 'agent-waiting':
+      return [DEDUCTION_IDS.waitingAgents]
+    case DEDUCTION_IDS.duplicateAgents:
+      return [DEDUCTION_IDS.duplicateAgents]
+    case DEDUCTION_IDS.noNonMainWorktrees:
+      return [DEDUCTION_IDS.noNonMainWorktrees]
+    case DEDUCTION_IDS.mainWorktreeAgents:
+      return [DEDUCTION_IDS.mainWorktreeAgents]
+    case 'status-hygiene':
+      return [DEDUCTION_IDS.inProgressHygiene]
+    case 'workspace-cleanup':
+      return [DEDUCTION_IDS.inactiveHygiene]
+    case 'workspace-unread':
+      return [DEDUCTION_IDS.unreadWorktrees]
+    case 'stale-workspaces':
+      return [DEDUCTION_IDS.staleHygiene]
+    case 'workspace-comments':
+      return [DEDUCTION_IDS.commentsMissing]
+    case DEDUCTION_IDS.terminalSurplus:
+      return [DEDUCTION_IDS.terminalSurplus]
+    case 'repo-setup-hooks':
+      return [DEDUCTION_IDS.repoSetup, DEDUCTION_IDS.repoArchive]
+    case DEDUCTION_IDS.remoteHosts:
+      return [DEDUCTION_IDS.remoteHosts]
+    case DEDUCTION_IDS.mcpIdle:
+      return [DEDUCTION_IDS.mcpIdle]
+    default:
+      return []
+  }
+}
+
 export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const now = snapshot.generatedAt
   const worktrees = snapshot.worktrees
@@ -122,10 +174,15 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     return coverageById.get(id)?.status === 'ok'
   }
 
-  const byId = new Map(worktrees.map((worktree) => [worktree.id, worktree]))
+  const worktreeKey = (worktree: Worktree): string => `${worktree.hostId}\u0000${worktree.id}`
+  const byKey = new Map(worktrees.map((worktree) => [worktreeKey(worktree), worktree]))
+  const byId = new Map<string, Worktree[]>()
   const byName = new Map<string, Worktree[]>()
   const byRepoName = new Map<string, Worktree[]>()
   for (const worktree of worktrees) {
+    const idList = byId.get(worktree.id) ?? []
+    idList.push(worktree)
+    byId.set(worktree.id, idList)
     const nameList = byName.get(worktree.name) ?? []
     nameList.push(worktree)
     byName.set(worktree.name, nameList)
@@ -135,16 +192,23 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     byRepoName.set(key, repoList)
   }
 
-  // A session with a worktreeId is resolved by that stable key. Name fallback is only allowed
-  // when it identifies one workspace; when a repo is known, the fallback must stay inside it.
+  function hostCompatible(agent: (typeof agents)[number], worktree: Worktree): boolean {
+    return !agent.hostId || !worktree.hostId || agent.hostId === worktree.hostId
+  }
+
+  // A session resolves by stable id/name only when the host-compatible candidates point to one
+  // workspace. Duplicate ids or names are ambiguous rather than silently picking a row.
   function resolveWorktree(agent: (typeof agents)[number]): Worktree | undefined {
-    if (agent.worktreeId) return byId.get(agent.worktreeId)
-    if (agent.repo) {
-      const exact = byRepoName.get(`${agent.repo}::${agent.workspace}`) ?? []
-      return exact.length === 1 ? exact[0] : undefined
+    let candidates: Worktree[]
+    if (agent.worktreeId) {
+      candidates = byId.get(agent.worktreeId) ?? []
+    } else if (agent.repo) {
+      candidates = byRepoName.get(`${agent.repo}::${agent.workspace}`) ?? []
+    } else {
+      candidates = byName.get(agent.workspace) ?? []
     }
-    const candidates = byName.get(agent.workspace) ?? []
-    return candidates.length === 1 ? candidates[0] : undefined
+    const compatible = candidates.filter((worktree) => hostCompatible(agent, worktree))
+    return compatible.length === 1 ? compatible[0] : undefined
   }
 
   const activeAgents = agents.filter((agent) => isActiveState(agent.state))
@@ -158,22 +222,23 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   for (const agent of activeAgents) {
     const worktree = resolveWorktree(agent)
     if (!worktree) continue
-    const list = sessionsByWorktree.get(worktree.id) ?? []
+    const key = worktreeKey(worktree)
+    const list = sessionsByWorktree.get(key) ?? []
     list.push(agent)
-    sessionsByWorktree.set(worktree.id, list)
+    sessionsByWorktree.set(key, list)
   }
   const mainSessionGroups = [...sessionsByWorktree.entries()]
-    .filter(([worktreeId]) => byId.get(worktreeId)?.isMain === true)
-    .map(([worktreeId, group]) => ({
-      name: byId.get(worktreeId)?.name ?? worktreeId,
+    .filter(([key]) => byKey.get(key)?.isMain === true)
+    .map(([key, group]) => ({
+      name: byKey.get(key)?.name ?? key,
       count: group.length
     }))
     .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name))
 
   const duplicateGroups = [...sessionsByWorktree.entries()]
-    .map(([worktreeId, group]) => ({
-      key: worktreeId,
-      workspace: byId.get(worktreeId)?.name ?? worktreeId,
+    .map(([key, group]) => ({
+      key,
+      workspace: byKey.get(key)?.name ?? key,
       count: group.length,
       working: group.filter((agent) => agent.state.toLowerCase() === 'working').length
     }))
@@ -194,7 +259,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     ['active', 'working', 'permission'].includes(worktree.status)
   )
   const nonMainNoAgents = nonMain.filter(
-    (worktree) => (sessionsByWorktree.get(worktree.id) ?? []).length === 0
+    (worktree) => (sessionsByWorktree.get(worktreeKey(worktree)) ?? []).length === 0
   )
   const inactiveNonMain = nonMainNoAgents.filter((worktree) => worktree.status === 'inactive')
   const stale = nonMainNoAgents.filter(
@@ -203,11 +268,11 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       worktree.lastActivityAt > 0 &&
       worktree.lastActivityAt < now - 7 * DAY
   )
-  const staleIds = new Set(stale.map((worktree) => worktree.id))
+  const staleKeys = new Set(stale.map((worktree) => worktreeKey(worktree)))
   const inProgressNoAgents = nonMainNoAgents.filter(
     (worktree) =>
       worktree.status !== 'inactive' &&
-      !staleIds.has(worktree.id) &&
+      !staleKeys.has(worktreeKey(worktree)) &&
       worktree.workspaceStatus === 'in-progress'
   )
   const terminalSurplus = liveTerminals - activeAgents.length
@@ -228,7 +293,11 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   // Only repos the person is actually touching matter for setup/archive coverage.
   const relevantRepos = new Set<string>()
   for (const worktree of nonMainGit) if (worktree.repo) relevantRepos.add(worktree.repo)
-  for (const agent of activeAgents) if (agent.repo) relevantRepos.add(agent.repo)
+  for (const agent of activeAgents) {
+    const worktree = resolveWorktree(agent)
+    if (worktree?.repo) relevantRepos.add(worktree.repo)
+    else if (agent.repo) relevantRepos.add(agent.repo)
+  }
   const relevant = unique(relevantRepos)
   const setupRelevant = relevant.filter((repo) => {
     const match = repos.find((item) => item.name === repo || item.path.endsWith(`/${repo}`))
@@ -476,16 +545,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     }
   ]
 
-  const allScored = dimensions.every((dimension) => dimension.score !== null)
-  const score = allScored
-    ? Math.round(
-        dimensions.reduce(
-          (sum, dimension) =>
-            sum + (dimension.score ?? 0) * dimension.weight,
-          0
-        ) / 100
-      )
-    : null
+  const score = overallScore(dimensions)
   let confidence: Confidence = 'complete'
   if (!hasAnyUsage) confidence = 'insufficient'
   else if (!coverage.every((item) => item.status === 'ok') || score === null) confidence = 'partial'
@@ -527,7 +587,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (sourceOk('worktrees') && nonMainGit.length >= 2) {
       wins.push(`已用 ${nonMainGit.length} 个非 main worktree 隔离并行任务`)
     }
-    if (agentsAvailable && activeAgents.length >= 5 && activeWorktrees.length >= 3) {
+    if (
+      workspaceAvailable &&
+      activeAgents.length >= 5 &&
+      activeWorktrees.length >= 3 &&
+      sessionsByWorktree.size > 0
+    ) {
       wins.push(`已形成多 agent 工作流：${activeAgents.length} 个活跃会话覆盖 ${sessionsByWorktree.size} 个工作区`)
     }
     if (agentsAvailable && usedAgentTypes.length >= 2) {
@@ -773,36 +838,69 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     }
   }
 
+  for (const recommendation of recommendations) {
+    const findingIds = recommendationFindingIds(recommendation.id)
+    const withoutFindings = dimensions.map((dimension) =>
+      dimension.id === recommendation.dimension
+        ? {
+            ...dimension,
+            score: scoreOf(
+              dimension.findings.filter((finding) => !findingIds.includes(finding.id))
+            )
+          }
+        : dimension
+    )
+    const simulated = overallScore(withoutFindings)
+    recommendation.points =
+      score === null || simulated === null ? 0 : Math.max(0, simulated - score)
+  }
+
   recommendations.sort(
     (left, right) =>
       right.points - left.points ||
       SEVERITY_ORDER[left.severity] - SEVERITY_ORDER[right.severity]
   )
 
+  function metricValue(
+    source: (typeof coverage)[number]['id'],
+    value: string
+  ): string {
+    const status = coverageById.get(source)?.status
+    if (status === 'ok') return value
+    if (status === 'partial') return `${value}（部分数据）`
+    return '数据不可用'
+  }
+
   const metrics: Metric[] = [
     {
       label: '工作区',
-      value: `${worktrees.length} 个（非 main ${nonMain.length}）`
+      value: metricValue('worktrees', `${worktrees.length} 个（非 main ${nonMain.length}）`)
     },
     {
       label: 'Agent 会话',
-      value: `${agents.length} 个（活跃 ${activeAgents.length} / 历史 ${historicalAgents.length}）`
+      value: metricValue(
+        'agents',
+        `${agents.length} 个（活跃 ${activeAgents.length} / 历史 ${historicalAgents.length}）`
+      )
     },
     {
       label: '自动化',
-      value: `${automations.length} 个（启用 ${enabledAutomations.length}）`
+      value: metricValue('automations', `${automations.length} 个（启用 ${enabledAutomations.length}）`)
     },
     {
       label: '仓库',
-      value: `${repos.length} 个（setup ${repos.filter((repo) => repo.setup.trim() !== '').length}）`
+      value: metricValue(
+        'repos',
+        `${repos.length} 个（setup ${repos.filter((repo) => repo.setup.trim() !== '').length}）`
+      )
     },
     {
       label: '远程主机',
-      value: `${connectedRemote.length}/${remoteHosts.length} 在线`
+      value: metricValue('hosts', `${connectedRemote.length}/${remoteHosts.length} 在线`)
     },
     {
       label: '插件 / MCP',
-      value: `${plugins.length} 个插件 / ${mcp.length} 个 MCP`
+      value: `${metricValue('plugins', `${plugins.length} 个插件`)} / ${metricValue('mcp', `${mcp.length} 个 MCP`)}`
     }
   ]
 
