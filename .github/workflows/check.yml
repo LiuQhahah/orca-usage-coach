@@ -32,5 +32,28 @@ jobs:
           ln -s "$RUNNER_TEMP/orca-server-${orca_version}-linux-x64/bin/orca-ide" "$RUNNER_TEMP/orca-bin/orca"
           echo "$RUNNER_TEMP/orca-bin" >> "$GITHUB_PATH"
 
+      - name: Install plugin authoring resources
+        run: |
+          set -euo pipefail
+          orca_version=1.4.312
+          for file in \
+            resources/plugins/declarative/orca.d.ts \
+            resources/plugins/declarative/orca-components.d.ts \
+            resources/plugins/declarative/orca-components-data.d.ts \
+            resources/plugins/declarative/orca-components-layout.d.ts \
+            resources/plugins/declarative/orca-runtime.mjs \
+            resources/plugins/declarative/orca-test-hooks.mjs \
+            resources/plugins/declarative/orca-test-register.mjs \
+            resources/plugins/declarative/orca-testing.mjs \
+            resources/plugins/types/orca-frame.d.ts \
+            resources/plugins/types/orca-host.d.ts \
+            resources/plugins/types/orca-services.d.ts \
+            resources/plugins/types/orca-testing.d.ts \
+            resources/plugins/types/orca-worker.d.ts
+          do
+            mkdir -p "$RUNNER_TEMP/$(dirname "$file")"
+            curl -fsSL "https://raw.githubusercontent.com/stablyai/orca/v${orca_version}/${file}" -o "$RUNNER_TEMP/${file}"
+          done
+
       - name: Check
         run: ./scripts/check.sh
