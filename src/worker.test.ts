@@ -259,6 +259,21 @@ test('wins are withheld when their source is partial', () => {
   )
 })
 
+test('infrastructure score is withheld when active repo sources are partial', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'worktrees' ? { ...item, status: 'partial' as const, detail: 'truncated' } : item
+  )
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  assert.equal(report.dimensions.find((item) => item.id === 'infrastructure')?.score, null)
+  assert.equal(
+    report.recommendations.some((item) => item.dimension === 'infrastructure'),
+    false
+  )
+})
+
 test('recommends creating an isolated worktree when only main worktrees exist', () => {
   const snapshot = sampleSnapshot()
   snapshot.worktrees = snapshot.worktrees.filter((worktree) => worktree.isMain)
@@ -301,7 +316,7 @@ test('stale workspace cleanup advice starts with a preview', () => {
   const report = analyzeUsage(snapshot)
   const recommendation = report.recommendations.find((item) => item.id === 'stale-workspaces')
   assert.ok(recommendation)
-  assert.ok((recommendation.action ?? '').startsWith('先运行 orca workspace cleanup preview --json'))
+  assert.ok((recommendation.action ?? '').startsWith('orca workspace cleanup preview --json'))
 })
 
 test('collector merges embedded worktree agents and fills missing agent fields', async () => {

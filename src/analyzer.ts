@@ -237,7 +237,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const automationAvailable =
     hasAnyUsage && sourceOk('automations') && automationRunsKnown
   const infrastructureAvailable =
-    hasAnyUsage && sourceOk('repos') && sourceOk('hosts') && sourceOk('mcp')
+    hasAnyUsage &&
+    sourceOk('repos') &&
+    sourceOk('hosts') &&
+    sourceOk('mcp') &&
+    sourceOk('worktrees') &&
+    sourceOk('agents')
 
   // ---- Rule deductions ---------------------------------------------------------------------
 
@@ -659,7 +664,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         dimension: 'hygiene',
         title: '清理已结束但仍留在列表里的工作区',
         detail: `${inactiveNonMain.length} 个非 main 工作区没有活跃 agent，且处于 inactive 状态。`,
-        action: '先运行 orca workspace cleanup preview --json 确认 Orca 的清理规则会保留/移除哪些工作区；需要时按预览结果处理，再执行 orca workspace cleanup run --json。',
+        action: 'orca workspace cleanup preview --json 确认 Orca 的清理规则会保留/移除哪些工作区；需要时按预览结果处理，再执行 orca workspace cleanup run --json。',
         points: pointsFor('hygiene', hygieneFindings, ['inactive-hygiene'])
       })
     }
@@ -684,7 +689,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
           .slice(0, 3)
           .map((worktree) => worktree.name)
           .join('、')}）。`,
-        action: '先运行 orca workspace cleanup preview --json 确认 Orca 的清理规则会保留哪些工作区；确认不再需要的再按预览结果处理或归档，不要只看 inactive/时间直接删除。',
+        action: 'orca workspace cleanup preview --json 确认 Orca 的清理规则会保留哪些工作区；确认不再需要的再按预览结果处理或归档，不要只看 inactive/时间直接删除。',
         points: pointsFor('hygiene', hygieneFindings, ['stale-hygiene'])
       })
     }
