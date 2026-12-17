@@ -3,6 +3,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
+import { REPORT_SCHEMA_VERSION } from './protocol'
 import type { UsageReport, UsageSnapshot } from './protocol'
 
 export const REPORT_KEY = 'usage-report'
@@ -10,7 +11,14 @@ export const REPORT_KEY = 'usage-report'
 function isReport(value: unknown): value is UsageReport {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const report = value as Partial<UsageReport>
-  return typeof report.score === 'number' && Array.isArray(report.dimensions)
+  return (
+    report.schemaVersion === REPORT_SCHEMA_VERSION &&
+    (report.score === null || typeof report.score === 'number') &&
+    Array.isArray(report.dimensions) &&
+    Array.isArray(report.recommendations) &&
+    Array.isArray(report.warnings) &&
+    Array.isArray(report.coverage)
+  )
 }
 
 type CollectSnapshot = () => Promise<UsageSnapshot>

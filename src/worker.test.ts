@@ -23,7 +23,7 @@ async function mountWith(
 
 test('scores five dimensions and turns evidence into next actions', () => {
   const report = sampleReport()
-  assert.ok(report.score >= 0 && report.score <= 100)
+  assert.ok((report.score ?? -1) >= 0 && (report.score ?? -1) <= 100)
   assert.equal(report.dimensions.length, 5)
   assert.equal(
     report.dimensions.reduce((sum, dimension) => sum + dimension.weight, 0),
@@ -75,7 +75,10 @@ test('a tidier setup scores higher than the sample', () => {
   healthy.mcp = [{ name: 'notion', enabledForNewWorkspaces: true, enabledWorkspaceCount: 2 }]
 
   const report = analyzeUsage(healthy)
-  assert.ok(report.score > sampleReport().score, `${report.score} should beat ${sampleReport().score}`)
+  const baseline = sampleReport()
+  const score = report.score ?? -1
+  const baselineScore = baseline.score ?? -1
+  assert.ok(score > baselineScore, `${score} should beat ${baselineScore}`)
   assert.equal(
     report.recommendations.some((item) => item.id.startsWith('automation-failing')),
     false
@@ -118,7 +121,7 @@ test('each failing automation gets its own recommendation and failure count', ()
 test('collector maps Orca CLI payloads and survives one failing source', async () => {
   const runner = async (args: readonly string[]): Promise<unknown> => {
     const key = args.join(' ')
-    if (key === 'worktree ps') {
+    if (key === 'worktree ps --limit 10000') {
       return {
         worktrees: [
           {
@@ -236,6 +239,43 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
   assert.deepEqual(snapshot.warnings, [])
 })
 
+test('a failed source withholds the total score instead of scoring it as empty', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'worktrees'
+      ? { ...item, status: 'failed' as const, detail: 'git unavailable' }
+      : item
+  )
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'partial')
+  assert.equal(report.dimensions.find((item) => item.id === 'workspace')?.score, null)
+})
+
+test('no usage is insufficient rather than a low score', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.worktrees = []
+  snapshot.agents = []
+  snapshot.automations = []
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'insufficient')
+  assert.ok(report.dimensions.every((item) => item.score === null))
+  assert.equal(report.recommendations.length, 0)
+})
+
+test('collector records a truncated page as partial coverage', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    if (args.join(' ') === 'worktree ps --limit 10000') {
+      return { worktrees: [], truncated: true, totalCount: 12000 }
+    }
+    return {}
+  })
+  const coverage = snapshot.coverage.find((item) => item.id === 'worktrees')
+  assert.equal(coverage?.status, 'partial')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('截断')))
+})
+
 test('collector reports a missing source as a warning', async () => {
   const snapshot = await collectSnapshot(async (args) => {
     if (args[0] === 'worktree') throw new Error('orca not found')
@@ -260,6 +300,22 @@ test('worker serves the stored report without rescanning', async () => {
   assert.equal(scans, 0)
   assert.equal(answer.score, report.score)
   assert.deepEqual(answer.dimensions.map((dimension) => dimension.id), report.dimensions.map((dimension) => dimension.id))
+  await worker.deactivate()
+})
+
+test('a report stored with an older schema is rescanned', async () => {
+  const main = await import('./worker')
+  const old = { ...sampleReport(), schemaVersion: 0 }
+  let scans = 0
+  const worker = await mountWith(
+    async () => {
+      scans += 1
+      return sampleSnapshot()
+    },
+    { [main.REPORT_KEY]: old }
+  )
+  await worker.request('usage.get')
+  assert.equal(scans, 1)
   await worker.deactivate()
 })
 

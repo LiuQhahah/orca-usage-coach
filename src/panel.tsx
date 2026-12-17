@@ -57,10 +57,17 @@ export function setup(ctx: PanelContext): void {
 }
 
 function gradeTone(grade: UsageReport['grade']): 'success' | 'accent' | 'warning' | 'danger' {
+  if (grade === 'NA') return 'warning'
   if (grade === 'A') return 'success'
   if (grade === 'B') return 'accent'
   if (grade === 'C') return 'warning'
   return 'danger'
+}
+
+function confidenceLabel(confidence: UsageReport['confidence']): string {
+  if (confidence === 'complete') return '数据完整'
+  if (confidence === 'partial') return '部分数据'
+  return '数据不足'
 }
 
 function severityLabel(severity: Severity): string {
@@ -107,6 +114,9 @@ function RecommendationView({ item, index }: { item: Recommendation; index: numb
           下一步
         </Text>
         <Text size="sm">{item.action}</Text>
+        <Text muted size="xs">
+          预计可改善综合分 +{item.points}
+        </Text>
       </Stack>
     </Collapsible>
   )
@@ -173,12 +183,17 @@ export default function Panel() {
               综合评分
             </Text>
             <Heading level={2}>
-              {current.score} / 100
+              {current.score === null ? '— / 100' : `${current.score} / 100`}
             </Heading>
           </Stack>
-          <Badge tone={gradeTone(current.grade)}>
-            {current.grade} · {current.gradeLabel}
-          </Badge>
+          <Stack gap="xs" align="end">
+            <Badge tone={gradeTone(current.grade)}>
+              {current.grade} · {current.gradeLabel}
+            </Badge>
+            <Text muted size="xs">
+              置信度：{confidenceLabel(current.confidence)}
+            </Text>
+          </Stack>
         </Row>
         <Text muted size="sm">
           {current.headline}
@@ -189,17 +204,27 @@ export default function Panel() {
         <Heading level={2}>五个维度</Heading>
         <Grid columns={2} gap="sm">
           {current.dimensions.map((dimension) => (
-            <Card key={dimension.id} title={`${dimension.label} · ${dimension.score}`}>
+            <Card
+              key={dimension.id}
+              title={`${dimension.label} · ${dimension.score === null ? '未评分' : dimension.score}`}
+            >
               <Stack gap="xs">
-                <Progress
-                  label={`${dimension.label} ${dimension.score} 分`}
-                  labelHidden
-                  value={dimension.score}
-                />
+                {dimension.score !== null ? (
+                  <Progress
+                    label={`${dimension.label} ${dimension.score} 分`}
+                    labelHidden
+                    value={dimension.score}
+                  />
+                ) : null}
                 <Text muted size="xs">
                   权重 {dimension.weight}%
                 </Text>
                 <Text size="xs">{dimension.summary}</Text>
+                {dimension.findings.map((finding) => (
+                  <Text key={finding.id} muted size="xs">
+                    −{finding.points} · {finding.label}
+                  </Text>
+                ))}
               </Stack>
             </Card>
           ))}
