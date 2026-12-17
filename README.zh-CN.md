@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-一个 Orca 插件：读取本机 Orca 的使用状态，给出 0–100 分、五个维度的评分、值得表扬的做法，以及按优先级排序的改进建议。
+一个 Orca 插件：读取本机 Orca 的使用状态，给出 0–100 分、五个维度的评分、值得表扬的做法，以及按优先级排序的改进建议。某个数据源缺失或不完整时，报告会明确标出数据缺口，而不是把它当作空数据来打分。
 
 数据只在本机通过 `orca` CLI 读取，最后一次报告保存在插件自己的存储里；不向任何外部服务发送数据。
 
@@ -36,13 +36,19 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 
 | 维度 | 权重 | 信号 |
 | --- | --- | --- |
-| 工作区隔离 | 25% | 非 main 工作区、main 上的 agent、同一工作区的并行会话、状态与评论 |
-| Agent 协作 | 20% | 会话数、working/waiting/blocked、agent 类型、同一工作区并发写者 |
-| 自动化可靠性 | 20% | 启用的自动化、最近失败次数、失败日志（例如 `command not found`） |
-| 配置与集成 | 15% | 常用仓库的 setup/archive hook、远程主机连接、MCP 启用情况、插件 |
-| 日常整理 | 20% | 7 天无活动的非 main 工作区、inactive 未清理、评论覆盖率、终端数量 |
+| 工作区隔离 | 25% | 非 main 工作区、main 上的活跃 agent 会话、同一工作区的并行活跃会话 |
+| Agent 协作 | 20% | 活跃与历史会话、working/waiting/blocked 状态 |
+| 自动化可靠性 | 20% | 启用的自动化、逐个自动化的失败运行、失败日志（例如 `command not found`） |
+| 配置与集成 | 15% | 常用仓库的 setup/archive hook、远程主机连接、MCP 启用情况 |
+| 日常整理 | 20% | 7 天无活动的非 main 工作区、inactive 未清理、状态/评论覆盖、终端数量 |
 
-评分是**改进提示**而不是审计结论：它偏好可复现的隔离、可靠自动化和整洁的交接，不奖励单纯“开了更多终端”。
+## 评分方式
+
+- 每个维度从 100 分开始，只在快照里出现对应信号时扣分；面板会在维度卡片下列出这些扣分项。
+- 总分是五个维度的加权和。每条建议会给出按“移除这条扣分项”重算得到的准确综合分增量（该维度已到下限时为 0），并按影响排序。
+- 读取失败或不完整的数据源（CLI 输出缺失、结果截断、主机未覆盖）会在报告里单独标出。只要有维度缺少可信数据，总分就暂不给出（`NA`），依赖该数据的建议也不会生成。
+- 完全没有可评估的 Orca 使用数据时标记为 `insufficient`，而不是给低分。旧 schema 的缓存报告会重新扫描。
+- 评分是**改进提示**而不是审计结论：它偏好可复现的隔离、可靠自动化和整洁的交接，不奖励单纯“开了更多终端”。
 
 ## 开发与验证
 
@@ -52,7 +58,7 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 
 脚本依次执行 `orca plugin types .`、`orca plugin validate .`、`orca plugin test .`、`orca plugin check .` 和 TypeScript 检查。类型检查优先使用已安装的 `tsc`；没有时通过 `npx` 使用固定版本的 TypeScript，并把 npm 缓存放进系统临时目录，避免污染全局 npm 缓存。
 
-`orca plugin check` 使用 `src/panel.check.ts` 里的固定报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在还没有缓存报告时首次打开，或点击“重新扫描”时执行。
+`orca plugin check` 使用 `src/fixtures.ts` 里的确定性报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在还没有缓存报告时首次打开，或点击“重新扫描”时执行。
 
 ## 本地加载到 Orca
 
@@ -81,17 +87,19 @@ orca plugin dev request . usage.refresh
 
 ## 文件
 
-- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list`、`agent installed` 采集快照；单个来源失败会进入 `warnings`。
+- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list` 采集快照。每个来源都有 `ok` / `partial` / `failed` 覆盖状态；返回结构异常、无法解析的记录、结果截断和主机未覆盖都会被记录。自动化运行历史按 `nextCursor` 翻页直到取完，并设置页数上限。worktree 行里内嵌的 agent 会话会和 `agent list` 合并，避免当前主机列表之外的会话被静默丢掉。
 - `src/analyzer.ts`：纯函数评分与建议生成，不依赖 Orca API，可用固定快照测试。
-- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；优先读取插件存储，没有报告时扫描，刷新时强制重新采集。
-- `src/panel.tsx`：评分、维度进度条、建议折叠项、值得表扬、关键信号。
+- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；只在缓存报告的 schema 与结构都与当前版本一致时读取，缺少报告时扫描，刷新时强制重新采集。
+- `src/panel.tsx`：评分或数据缺口状态、带扣分项的维度条、建议折叠项、值得表扬、关键信号。
 - `src/fixtures.ts`：测试与 `panel.check.ts` 的确定性样例。
 - `src/protocol.ts`：跨 worker/panel 的数据契约与 Orca 请求声明。
 
 ## 注意
 
-- 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或 agent 会话涉及的仓库），不会被大量休眠仓库稀释。
-- 自动化失败会逐个读取已启用自动化运行输出中的 `command not found: <agent>`，因此能直接把“agent 未安装/不在 PATH”这类原因说出来。
+- 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或活跃 agent 会话涉及的仓库），不会被大量休眠仓库稀释。
+- 自动化失败按每个自动化自己的运行记录计算，且只取最近 6 次运行；更早的失败不计入当前分数。当该自动化的输出包含 `command not found: <agent>` 时，报告能直接指出“agent 未安装/不在 PATH”。
+- 活跃 agent 会话无法匹配到工作区时，只暂不给出工作区隔离维度分数；Agent 协作和日常整理维度仍按可见数据评分。
+- 清理建议以 `orca workspace cleanup preview --json` 开头；最终是否移除由 Orca 的预览规则决定，报告不会假设所有 inactive 工作区都能删。
 - 报告里的分数会随着 Orca 状态变化；面板按钮会强制重新采集。若 CLI 暂时不可用，面板显示失败原因，不会用旧数据静默覆盖新结果。
 
 ## License

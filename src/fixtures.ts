@@ -9,6 +9,7 @@ function worktree(overrides: Partial<Worktree> & { id: string; name: string }): 
   return {
     id,
     repo: rest.repo ?? name,
+    hostId: rest.hostId ?? 'local',
     name,
     path: `/tmp/${overrides.name}`,
     kind: 'git',
@@ -38,6 +39,7 @@ function agent(overrides: Partial<AgentSession> & { id: string; workspace: strin
     workspace,
     repo: '',
     hostId: 'local',
+    worktreeId: '',
     updatedAt: NOW,
     ...rest
   }
@@ -104,12 +106,12 @@ export function sampleSnapshot(): UsageSnapshot {
       })
     ],
     agents: [
-      agent({ id: 'a-atlas', workspace: 'Atlas', repo: 'Atlas', state: 'waiting' }),
-      agent({ id: 'a-cedar-1', workspace: 'cedar', repo: 'metrics-db', state: 'working' }),
-      agent({ id: 'a-cedar-2', workspace: 'cedar', repo: 'metrics-db', state: 'done' }),
-      agent({ id: 'a-maple', workspace: 'maple', repo: 'dashboard-web', state: 'done' }),
-      agent({ id: 'a-docs', workspace: 'docs workspace', state: 'working' }),
-      agent({ id: 'a-pi', workspace: 'Spec drafting', agent: 'pi', kind: 'chat', state: 'done' })
+      agent({ id: 'a-atlas', workspace: 'Atlas', repo: 'Atlas', worktreeId: 'w-atlas', state: 'waiting' }),
+      agent({ id: 'a-cedar-1', workspace: 'cedar', repo: 'metrics-db', worktreeId: 'w-cedar', state: 'working' }),
+      agent({ id: 'a-cedar-2', workspace: 'cedar', repo: 'metrics-db', worktreeId: 'w-cedar', state: 'working' }),
+      agent({ id: 'a-maple', workspace: 'maple', repo: 'dashboard-web', worktreeId: 'w-maple', state: 'done' }),
+      agent({ id: 'a-docs', workspace: 'docs workspace', worktreeId: 'w-docs', state: 'working' }),
+      agent({ id: 'a-pi', workspace: 'Spec drafting', agent: 'pi', kind: 'chat', worktreeId: 'w-spec', state: 'done' })
     ],
     automations: [
       {
@@ -121,6 +123,7 @@ export function sampleSnapshot(): UsageSnapshot {
         workspace: 'docs workspace',
         rrule: 'FREQ=DAILY;BYHOUR=10;BYMINUTE=10',
         lastRunAt: NOW,
+        runsAvailable: true,
         runs: [
           {
             number: 13,
@@ -217,7 +220,16 @@ export function sampleSnapshot(): UsageSnapshot {
         enabledWorkspaceCount: 0
       }
     ],
-    installedAgents: ['dsh', 'pi', 'codex'],
+    coverage: [
+      { id: 'worktrees', label: '工作区', status: 'ok', detail: '' },
+      { id: 'agents', label: 'Agent 会话', status: 'ok', detail: '' },
+      { id: 'automations', label: '自动化', status: 'ok', detail: '' },
+      { id: 'automation-runs', label: '自动化运行记录', status: 'ok', detail: '' },
+      { id: 'repos', label: '仓库', status: 'ok', detail: '' },
+      { id: 'hosts', label: '主机', status: 'ok', detail: '' },
+      { id: 'plugins', label: '插件', status: 'ok', detail: '' },
+      { id: 'mcp', label: 'MCP', status: 'ok', detail: '' }
+    ],
     warnings: []
   }
 }
