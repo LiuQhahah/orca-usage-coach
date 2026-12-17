@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -22,14 +22,23 @@ jobs:
         run: |
           set -euo pipefail
           orca_version=1.4.312
+          case "$(uname -m)" in
+            arm64) arch=arm64 ;;
+            x86_64) arch=x64 ;;
+            *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
           release_url="https://github.com/stablyai/orca/releases/download/v${orca_version}"
-          mkdir -p "$RUNNER_TEMP/orca" "$RUNNER_TEMP/orca-bin"
-          curl -fsSL "$release_url/orca-server-linux-x64.tar.gz" -o "$RUNNER_TEMP/orca-server-linux-x64.tar.gz"
-          curl -fsSL "$release_url/orca-server-sha256sums.txt" -o "$RUNNER_TEMP/orca-server-sha256sums.txt"
-          (cd "$RUNNER_TEMP" && grep '  orca-server-linux-x64.tar.gz$' orca-server-sha256sums.txt | sha256sum -c -)
-          tar -xzf "$RUNNER_TEMP/orca-server-linux-x64.tar.gz" -C "$RUNNER_TEMP/orca" --strip-components=1
-          ln -s "$RUNNER_TEMP/orca/bin/orca-ide" "$RUNNER_TEMP/orca-bin/orca"
+          dmg="$RUNNER_TEMP/orca-macos-${arch}.dmg"
+          mount="$RUNNER_TEMP/orca-mount"
+          mkdir -p "$mount" "$RUNNER_TEMP/orca-bin"
+          curl -fsSL "$release_url/orca-macos-${arch}.dmg" -o "$dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          ln -s "$mount/Orca.app/Contents/Resources/bin/orca" "$RUNNER_TEMP/orca-bin/orca"
           echo "$RUNNER_TEMP/orca-bin" >> "$GITHUB_PATH"
 
       - name: Check
         run: ./scripts/check.sh
+
+      - name: Detach Orca disk image
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/orca-mount" || true
