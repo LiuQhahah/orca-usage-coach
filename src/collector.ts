@@ -16,6 +16,9 @@ import type {
 
 export type Runner = (args: readonly string[]) => Promise<unknown>
 
+const AUTOMATION_RUN_PAGE_SIZE = 100
+const MAX_AUTOMATION_RUN_PAGES = 50
+
 type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void
 type ChildProcessModule = {
   execFile: (
@@ -389,16 +392,49 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
         const item = record(value)
         const id = text(item, 'id')
         if (!id) return null
-        const label = `自动化「${text(item, 'name') || id}」运行记录`
-        const runsResult = await safe(
-          ['automations', 'runs', '--id', id, '--limit', '6'],
-          label
-        )
-        if (runsResult.error) runErrors.push(`${text(item, 'name') || id}：${runsResult.error}`)
-        const issues = sourceIssues(runsResult.value)
-        if (issues.length > 0) runIssues.push(`${text(item, 'name') || id}：${issues.join('；')}`)
-        const runs = compact(array(record(runsResult.value)?.runs).map(parseAutomationRun))
-        return parseAutomation(value, runs, !runsResult.error)
+        const name = text(item, 'name') || id
+        const label = `自动化「${name}」运行记录`
+        const runs: AutomationRun[] = []
+        const seenCursors = new Set<string>()
+        let cursor: string | undefined
+        let pages = 0
+        let failed = false
+        for (;;) {
+          const args = [
+            'automations',
+            'runs',
+            '--id',
+            id,
+            '--limit',
+            String(AUTOMATION_RUN_PAGE_SIZE)
+          ]
+          if (cursor) args.push('--cursor', cursor)
+          const page = await safe(args, label)
+          if (page.error) {
+            runErrors.push(`${name}：${page.error}`)
+            failed = true
+            break
+          }
+          pages += 1
+          const issues = sourceIssues(page.value)
+          if (issues.length > 0) runIssues.push(`${name}：${issues.join('；')}`)
+          runs.push(...compact(array(record(page.value)?.runs).map(parseAutomationRun)))
+          const next = record(page.value)?.nextCursor
+          if (typeof next !== 'string' || next === '') break
+          if (seenCursors.has(next)) {
+            runIssues.push(`${name}：运行记录分页游标重复，已停止翻页`)
+            break
+          }
+          if (pages >= MAX_AUTOMATION_RUN_PAGES) {
+            runIssues.push(
+              `${name}：运行记录超过 ${MAX_AUTOMATION_RUN_PAGES * AUTOMATION_RUN_PAGE_SIZE} 条，未继续翻页`
+            )
+            break
+          }
+          seenCursors.add(next)
+          cursor = next
+        }
+        return parseAutomation(value, runs, !failed)
       })
     )
   )

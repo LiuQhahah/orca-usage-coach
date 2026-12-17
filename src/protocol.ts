@@ -5,25 +5,29 @@ export type DimensionId = 'workspace' | 'agents' | 'automations' | 'infrastructu
 
 export type Confidence = 'complete' | 'partial' | 'insufficient'
 
+export const DEDUCTION_IDS = {
+  mainWorktreeAgents: 'main-worktree-agents',
+  noNonMainWorktrees: 'no-non-main-worktrees',
+  duplicateAgents: 'duplicate-agents',
+  noActiveAgents: 'no-active-agents',
+  blockedAgents: 'blocked-agents',
+  waitingAgents: 'waiting-agents',
+  automationNone: 'automation-none',
+  repoSetup: 'repo-setup',
+  repoArchive: 'repo-archive',
+  remoteHosts: 'remote-hosts',
+  mcpIdle: 'mcp-idle',
+  staleHygiene: 'stale-hygiene',
+  inactiveHygiene: 'inactive-hygiene',
+  inProgressHygiene: 'in-progress-hygiene',
+  commentsMissing: 'comments-missing',
+  unreadWorktrees: 'unread-worktrees',
+  terminalSurplus: 'terminal-surplus'
+} as const
+
 export type DeductionId =
-  | 'main-worktree-agents'
-  | 'no-non-main-worktrees'
-  | 'duplicate-agents'
-  | 'no-active-agents'
-  | 'blocked-agents'
-  | 'waiting-agents'
-  | 'automation-none'
+  | (typeof DEDUCTION_IDS)[keyof typeof DEDUCTION_IDS]
   | `automation-failure-${string}`
-  | 'repo-setup'
-  | 'repo-archive'
-  | 'remote-hosts'
-  | 'mcp-idle'
-  | 'stale-hygiene'
-  | 'inactive-hygiene'
-  | 'in-progress-hygiene'
-  | 'comments-missing'
-  | 'unread-worktrees'
-  | 'terminal-surplus'
 
 export type Deduction = {
   id: DeductionId

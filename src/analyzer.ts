@@ -1,6 +1,6 @@
 // Pure scoring and advice. No Orca APIs here: src/collector.ts gathers a snapshot and this file
 // turns it into measured scores, score deductions and concrete next actions.
-import { REPORT_SCHEMA_VERSION } from './protocol'
+import { DEDUCTION_IDS, REPORT_SCHEMA_VERSION } from './protocol'
 import type {
   Confidence,
   Deduction,
@@ -28,6 +28,9 @@ const SEVERITY_ORDER: Record<Recommendation['severity'], number> = {
   medium: 2,
   low: 3
 }
+const CREATE_WORKTREE_ACTION =
+  '在 Orca 侧边栏为仓库新建子 worktree，或执行 orca worktree create --repo <repo> --name <name> 后把会话移过去。'
+const CLEANUP_PREVIEW_COMMAND = 'orca workspace cleanup preview --json'
 
 function clamp(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)))
@@ -55,6 +58,14 @@ function isFailed(run: { status: string; error: string }): boolean {
 
 function failedRunsOf(runs: { status: string; error: string }[]): number {
   return runs.filter((run) => isFailed(run)).length
+}
+
+const RECENT_AUTOMATION_RUNS = 6
+
+function recentRunsOf<T extends { createdAt: number; number: number }>(runs: readonly T[]): T[] {
+  return [...runs]
+    .sort((left, right) => right.createdAt - left.createdAt || right.number - left.number)
+    .slice(0, RECENT_AUTOMATION_RUNS)
 }
 
 function automationFailurePenalty(failedCount: number): number {
@@ -108,8 +119,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const coverage = snapshot.coverage ?? []
   const coverageById = new Map(coverage.map((item) => [item.id, item]))
   const sourceOk = (id: (typeof coverage)[number]['id']): boolean => {
-    const item = coverageById.get(id)
-    return item === undefined || item.status === 'ok'
+    return coverageById.get(id)?.status === 'ok'
   }
 
   const byId = new Map(worktrees.map((worktree) => [worktree.id, worktree]))
@@ -143,7 +153,6 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const activeMainSessions = activeAgents.filter(
     (agent) => resolveWorktree(agent)?.isMain === true
   )
-  const mainAgentWorkspaces = unique(activeMainSessions.map((agent) => agent.workspace))
   const usedAgentTypes = unique(activeAgents.map((agent) => agent.agent).filter(Boolean))
   const sessionsByWorktree = new Map<string, typeof agents>()
   for (const agent of activeAgents) {
@@ -153,6 +162,13 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     list.push(agent)
     sessionsByWorktree.set(worktree.id, list)
   }
+  const mainSessionGroups = [...sessionsByWorktree.entries()]
+    .filter(([worktreeId]) => byId.get(worktreeId)?.isMain === true)
+    .map(([worktreeId, group]) => ({
+      name: byId.get(worktreeId)?.name ?? worktreeId,
+      count: group.length
+    }))
+    .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name))
 
   const duplicateGroups = [...sessionsByWorktree.entries()]
     .map(([worktreeId, group]) => ({
@@ -200,7 +216,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
   const enabledAutomations = automations.filter((automation) => automation.enabled)
   const failingEnabled = enabledAutomations.filter(
-    (automation) => automation.runsAvailable && failedRunsOf(automation.runs) > 0
+    (automation) =>
+      automation.runsAvailable && failedRunsOf(recentRunsOf(automation.runs)) > 0
   )
   const automationRunsKnown =
     sourceOk('automation-runs') && enabledAutomations.every((automation) => automation.runsAvailable)
@@ -230,9 +247,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const externalPlugins = plugins.filter((plugin) => !plugin.official && !plugin.bundled)
 
   const hasAnyUsage = worktrees.length > 0 || agents.length > 0 || automations.length > 0
-  const agentsAvailable =
-    hasAnyUsage && sourceOk('agents') && sourceOk('worktrees') && activeUnresolved.length === 0
-  const workspaceAvailable = agentsAvailable
+  const agentsAvailable = hasAnyUsage && sourceOk('agents') && sourceOk('worktrees')
+  const workspaceAvailable = agentsAvailable && activeUnresolved.length === 0
   const hygieneAvailable = agentsAvailable
   const automationAvailable =
     hasAnyUsage && sourceOk('automations') && automationRunsKnown
@@ -251,7 +267,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (activeMainSessions.length > 0) {
       addDeduction(
         workspaceFindings,
-        'main-worktree-agents',
+        DEDUCTION_IDS.mainWorktreeAgents,
         '活跃 agent 会话落在 main worktree',
         Math.min(25, percent(activeMainSessions.length, activeAgents.length) * 50)
       )
@@ -259,7 +275,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (nonMainGit.length === 0 && activeAgents.length > 0) {
       addDeduction(
         workspaceFindings,
-        'no-non-main-worktrees',
+        DEDUCTION_IDS.noNonMainWorktrees,
         '有 agent 会话但没有非 main worktree',
         20
       )
@@ -270,7 +286,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     )
     addDeduction(
       workspaceFindings,
-      'duplicate-agents',
+      DEDUCTION_IDS.duplicateAgents,
       '同一工作区内有并行活跃 agent 会话',
       duplicatePenalty
     )
@@ -279,17 +295,17 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const agentFindings: Deduction[] = []
   if (agentsAvailable) {
     if (activeAgents.length === 0) {
-      addDeduction(agentFindings, 'no-active-agents', '没有活跃的 agent 会话', 40)
+      addDeduction(agentFindings, DEDUCTION_IDS.noActiveAgents, '没有活跃的 agent 会话', 40)
     } else {
       addDeduction(
         agentFindings,
-        'blocked-agents',
+        DEDUCTION_IDS.blockedAgents,
         '阻塞的 agent 会话',
         Math.min(40, blockedAgents.length * 20)
       )
       addDeduction(
         agentFindings,
-        'waiting-agents',
+        DEDUCTION_IDS.waitingAgents,
         '等待确认的 agent 会话',
         Math.min(15, waitingAgents.length * 5)
       )
@@ -301,13 +317,13 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (enabledAutomations.length === 0) {
       addDeduction(
         automationFindings,
-        'automation-none',
+        DEDUCTION_IDS.automationNone,
         automations.length > 0 ? '配置了自动化但均未启用' : '尚未配置自动化',
         automations.length > 0 ? 45 : 55
       )
     } else {
       for (const automation of failingEnabled) {
-        const failedCount = failedRunsOf(automation.runs)
+        const failedCount = failedRunsOf(recentRunsOf(automation.runs))
         addDeduction(
           automationFindings,
           `automation-failure-${automation.id}`,
@@ -324,7 +340,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (relevant.length >= 2 && setupRatio < 0.5) {
       addDeduction(
         infrastructureFindings,
-        'repo-setup',
+        DEDUCTION_IDS.repoSetup,
         '常用仓库的 setup 覆盖不足',
         Math.min(20, (0.5 - setupRatio) * 40)
       )
@@ -332,7 +348,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (relevant.length >= 2 && archiveRelevant === 0) {
       addDeduction(
         infrastructureFindings,
-        'repo-archive',
+        DEDUCTION_IDS.repoArchive,
         '常用仓库缺少 archive hook',
         5
       )
@@ -340,12 +356,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (remoteHosts.length > 0 && connectedRemote.length === 0) {
       addDeduction(
         infrastructureFindings,
-        'remote-hosts',
+        DEDUCTION_IDS.remoteHosts,
         '远程主机都没有连接',
         remoteHosts.length > 8 ? 15 : 10
       )
     }
-    addDeduction(infrastructureFindings, 'mcp-idle', 'MCP 服务没有应用到工作区', mcpIdle ? 10 : 0)
+    addDeduction(infrastructureFindings, DEDUCTION_IDS.mcpIdle, 'MCP 服务没有应用到工作区', mcpIdle ? 10 : 0)
   }
 
   const hygieneFindings: Deduction[] = []
@@ -353,37 +369,37 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     const noAgentTotal = nonMainNoAgents.length
     addDeduction(
       hygieneFindings,
-      'stale-hygiene',
+      DEDUCTION_IDS.staleHygiene,
       '超过 7 天无活动的非 main 工作区',
       Math.min(20, percent(stale.length, noAgentTotal) * 20)
     )
     addDeduction(
       hygieneFindings,
-      'inactive-hygiene',
+      DEDUCTION_IDS.inactiveHygiene,
       '处于 inactive 且无活跃 agent 的工作区',
       Math.min(20, percent(inactiveNonMain.length, noAgentTotal) * 20)
     )
     addDeduction(
       hygieneFindings,
-      'in-progress-hygiene',
+      DEDUCTION_IDS.inProgressHygiene,
       '没有活跃 agent 却仍为 in-progress 的工作区',
       Math.min(10, percent(inProgressNoAgents.length, noAgentTotal) * 10)
     )
     addDeduction(
       hygieneFindings,
-      'comments-missing',
+      DEDUCTION_IDS.commentsMissing,
       '非 main 工作区没有交接评论',
       nonMain.length > 0 && commentedNonMain.length === 0 ? 10 : 0
     )
     addDeduction(
       hygieneFindings,
-      'unread-worktrees',
+      DEDUCTION_IDS.unreadWorktrees,
       '未读工作区过多',
       unread.length > 3 ? 5 : 0
     )
     addDeduction(
       hygieneFindings,
-      'terminal-surplus',
+      DEDUCTION_IDS.terminalSurplus,
       '终端数量明显超过活跃会话',
       terminalOverloaded ? 10 : 0
     )
@@ -405,7 +421,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     failingEnabled.length === 0
       ? '最近没有失败'
       : `失败自动化：${failingEnabled
-          .map((automation) => `${automation.name} ${failedRunsOf(automation.runs)} 次`)
+          .map((automation) => `${automation.name} ${failedRunsOf(recentRunsOf(automation.runs))} 次`)
           .join('、')}`
   const automationSummary = automationAvailable
     ? `${enabledAutomations.length} 个启用 / ${automations.length} 个配置；${automationFailuresSummary}。`
@@ -535,11 +551,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
   if (automationAvailable) {
     for (const automation of failingEnabled) {
-      const failed = automation.runs.filter((run) => isFailed(run))
+      const recentRuns = recentRunsOf(automation.runs)
+      const failed = recentRuns.filter((run) => isFailed(run))
       const needle = automation.agentId
         ? `command not found: ${automation.agentId.toLowerCase()}`
         : ''
-      const missing = needle !== '' && automation.runs.some((run) =>
+      const missing = needle !== '' && recentRuns.some((run) =>
         run.output.toLowerCase().includes(needle)
       )
       const points = weighted('automations', automationFailurePenalty(failed.length))
@@ -559,7 +576,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
     if (enabledAutomations.length === 0) {
       recommendations.push({
-        id: 'automation-none',
+        id: DEDUCTION_IDS.automationNone,
         severity: automations.length > 0 ? 'medium' : 'low',
         dimension: 'automations',
         title: '把重复性的巡检交给 Orca 自动化',
@@ -568,7 +585,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
             ? `配置了 ${automations.length} 个自动化，但目前都没有启用。`
             : '还没有配置任何定时自动化。',
         action: '用一个每日/每周自动化承接状态巡检或依赖更新，先在已有工作区里跑通再扩大范围。',
-        points: pointsFor('automations', automationFindings, ['automation-none'])
+        points: pointsFor('automations', automationFindings, [DEDUCTION_IDS.automationNone])
       })
     }
   }
@@ -582,7 +599,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         title: '启动一个活跃的 agent 会话',
         detail: `当前只有 ${historicalAgents.length} 个历史会话，没有正在进行的 agent 会话。`,
         action: '在目标 worktree 里启动一个 agent 并给它明确任务；完成后再结束会话，避免只剩历史记录。',
-        points: pointsFor('agents', agentFindings, ['no-active-agents'])
+        points: pointsFor('agents', agentFindings, [DEDUCTION_IDS.noActiveAgents])
       })
     }
     if (blockedAgents.length > 0) {
@@ -593,7 +610,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         title: '处理阻塞中的 agent 会话',
         detail: `${blockedAgents.map((agent) => `${agent.workspace}（${agent.agent}）`).join('、')} 处于 blocked，需要你介入才能继续。`,
         action: '打开对应工作区处理阻塞原因，或结束该会话，避免并发位被长期占用。',
-        points: pointsFor('agents', agentFindings, ['blocked-agents'])
+        points: pointsFor('agents', agentFindings, [DEDUCTION_IDS.blockedAgents])
       })
     }
     if (waitingAgents.length > 0) {
@@ -604,7 +621,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         title: '处理等待中的 agent 会话',
         detail: `${waitingAgents.map((agent) => `${agent.workspace}（${agent.agent}）`).join('、')} 处于 waiting，通常是在等你确认或输入。`,
         action: '打开对应工作区回复或确认，或结束该会话，避免它继续占用并发位。',
-        points: pointsFor('agents', agentFindings, ['waiting-agents'])
+        points: pointsFor('agents', agentFindings, [DEDUCTION_IDS.waitingAgents])
       })
     }
   }
@@ -612,35 +629,37 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   if (workspaceAvailable) {
     if (duplicateGroups.length > 0) {
       recommendations.push({
-        id: 'duplicate-agents',
+        id: DEDUCTION_IDS.duplicateAgents,
         severity: duplicateWorkingGroups.length > 0 ? 'high' : 'medium',
         dimension: 'workspace',
         title: '同一工作区内有多个活跃 agent 会话',
         detail: `${duplicateGroups.map((group) => `${group.workspace}×${group.count}`).join('、')} 共享同一个文件系统；多个活跃会话若同时编辑同一批文件，改动可能互相覆盖，当前只能确认会话状态，不能确认是否正在写入。`,
         action: '先确认这些会话是否都在修改文件；需要并行写入时把任务拆到独立 worktree，或用只读审查、不同文件范围来分工。',
-        points: pointsFor('workspace', workspaceFindings, ['duplicate-agents'])
+        points: pointsFor('workspace', workspaceFindings, [DEDUCTION_IDS.duplicateAgents])
       })
     }
     if (nonMainGit.length === 0 && activeAgents.length > 0) {
       recommendations.push({
-        id: 'no-non-main-worktrees',
+        id: DEDUCTION_IDS.noNonMainWorktrees,
         severity: 'medium',
         dimension: 'workspace',
         title: '为隔离任务创建非 main worktree',
         detail: `当前没有非 main 的 Git worktree，${activeAgents.length} 个活跃会话没有可隔离的 Git 工作区。`,
-        action: '在 Orca 侧边栏为仓库创建子 worktree，或执行 orca worktree create --repo <repo> --name <name>，再把会话移过去。',
-        points: pointsFor('workspace', workspaceFindings, ['no-non-main-worktrees'])
+        action: CREATE_WORKTREE_ACTION,
+        points: pointsFor('workspace', workspaceFindings, [DEDUCTION_IDS.noNonMainWorktrees])
       })
     }
     if (activeMainSessions.length > 0) {
       recommendations.push({
-        id: 'main-worktree-agents',
+        id: DEDUCTION_IDS.mainWorktreeAgents,
         severity: 'high',
         dimension: 'workspace',
         title: '活跃 agent 会话运行在 main worktree',
-        detail: `${mainAgentWorkspaces.join('、')} 的 ${activeMainSessions.length} 个活跃会话运行在 main worktree 上；如果这些会话会写文件，未提交改动容易混入主分支。`,
-        action: '在 Orca 侧边栏为仓库新建子 worktree，或执行 orca worktree create --repo <repo> --name <name> 后把会话移过去。',
-        points: pointsFor('workspace', workspaceFindings, ['main-worktree-agents'])
+        detail: `运行在 main worktree 上的活跃会话：${mainSessionGroups
+          .map((group) => `${group.name}×${group.count}`)
+          .join('、')}；如果这些会话会写文件，未提交改动容易混入主分支。`,
+        action: CREATE_WORKTREE_ACTION,
+        points: pointsFor('workspace', workspaceFindings, [DEDUCTION_IDS.mainWorktreeAgents])
       })
     }
   }
@@ -654,7 +673,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         title: '工作区状态和评论没有跟上进度',
         detail: `${inProgressNoAgents.length}/${nonMainNoAgents.length} 个没有活跃 agent 的非 main 工作区仍是 in-progress；有评论的非 main 工作区 ${commentedNonMain.length}/${nonMain.length}。`,
         action: '用 orca worktree set --worktree <selector> --workspace-status completed --comment "交接说明" 更新，或直接在侧边栏改状态/写评论。',
-        points: pointsFor('hygiene', hygieneFindings, ['in-progress-hygiene'])
+        points: pointsFor('hygiene', hygieneFindings, [DEDUCTION_IDS.inProgressHygiene])
       })
     }
     if (inactiveNonMain.length >= 3) {
@@ -664,8 +683,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         dimension: 'hygiene',
         title: '清理已结束但仍留在列表里的工作区',
         detail: `${inactiveNonMain.length} 个非 main 工作区没有活跃 agent，且处于 inactive 状态。`,
-        action: 'orca workspace cleanup preview --json 确认 Orca 的清理规则会保留/移除哪些工作区；需要时按预览结果处理，再执行 orca workspace cleanup run --json。',
-        points: pointsFor('hygiene', hygieneFindings, ['inactive-hygiene'])
+        action: `${CLEANUP_PREVIEW_COMMAND} 确认 Orca 的清理规则会保留/移除哪些工作区；需要时按预览结果处理，再执行 orca workspace cleanup run --json。`,
+        points: pointsFor('hygiene', hygieneFindings, [DEDUCTION_IDS.inactiveHygiene])
       })
     }
     if (unread.length > 3) {
@@ -676,7 +695,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         title: '清理未读工作区',
         detail: `有 ${unread.length} 个工作区仍标记为未读。`,
         action: '处理完后用 orca worktree set --worktree <selector> --read 标记已读，或在侧边栏直接清除未读。',
-        points: pointsFor('hygiene', hygieneFindings, ['unread-worktrees'])
+        points: pointsFor('hygiene', hygieneFindings, [DEDUCTION_IDS.unreadWorktrees])
       })
     }
     if (stale.length > 0) {
@@ -689,8 +708,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
           .slice(0, 3)
           .map((worktree) => worktree.name)
           .join('、')}）。`,
-        action: 'orca workspace cleanup preview --json 确认 Orca 的清理规则会保留哪些工作区；确认不再需要的再按预览结果处理或归档，不要只看 inactive/时间直接删除。',
-        points: pointsFor('hygiene', hygieneFindings, ['stale-hygiene'])
+        action: `${CLEANUP_PREVIEW_COMMAND} 确认 Orca 的清理规则会保留哪些工作区；确认不再需要的再按预览结果处理或归档，不要只看 inactive/时间直接删除。`,
+        points: pointsFor('hygiene', hygieneFindings, [DEDUCTION_IDS.staleHygiene])
       })
     }
     if (nonMain.length > 0 && commentedNonMain.length === 0) {
@@ -701,24 +720,24 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         title: '给进行中的工作区留下交接评论',
         detail: `非 main 工作区中还没有任何评论，后续接手时缺少任务上下文。`,
         action: '在 Orca 侧边栏给正在推进的工作区写一句状态/交接说明，或在状态更新时同步评论。',
-        points: pointsFor('hygiene', hygieneFindings, ['comments-missing'])
+        points: pointsFor('hygiene', hygieneFindings, [DEDUCTION_IDS.commentsMissing])
       })
     }
     if (terminalOverloaded) {
       recommendations.push({
-        id: 'terminal-surplus',
+        id: DEDUCTION_IDS.terminalSurplus,
         severity: 'low',
         dimension: 'hygiene',
         title: '清理闲置终端',
         detail: `当前有 ${liveTerminals} 个 live terminal，但只有 ${activeAgents.length} 个活跃 agent 会话。`,
         action: '关闭不再需要的终端，保留与活跃任务对应的会话。',
-        points: pointsFor('hygiene', hygieneFindings, ['terminal-surplus'])
+        points: pointsFor('hygiene', hygieneFindings, [DEDUCTION_IDS.terminalSurplus])
       })
     }
   }
 
   if (infrastructureAvailable) {
-    const repoHookPoints = pointsFor('infrastructure', infrastructureFindings, ['repo-setup', 'repo-archive'])
+    const repoHookPoints = pointsFor('infrastructure', infrastructureFindings, [DEDUCTION_IDS.repoSetup, DEDUCTION_IDS.repoArchive])
     if (repoHookPoints > 0) {
       recommendations.push({
         id: 'repo-setup-hooks',
@@ -732,24 +751,24 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     }
     if (remoteHosts.length > 0 && connectedRemote.length === 0) {
       recommendations.push({
-        id: 'remote-hosts',
+        id: DEDUCTION_IDS.remoteHosts,
         severity: remoteHosts.length > 8 ? 'low' : 'medium',
         dimension: 'infrastructure',
         title: '审视一批未连接的远程主机',
         detail: `配置了 ${remoteHosts.length} 个 SSH host，但当前 0 个处于连接状态。`,
-        action: '用 orca host list --json 核对；长期不用的用 orca host rm <name> 移除，需要时再连接。',
-        points: pointsFor('infrastructure', infrastructureFindings, ['remote-hosts'])
+        action: '用 orca host list --json 核对；长期不用的用 orca host rm --host ssh:<target-id> 移除，需要时再连接。',
+        points: pointsFor('infrastructure', infrastructureFindings, [DEDUCTION_IDS.remoteHosts])
       })
     }
     if (mcpIdle) {
       recommendations.push({
-        id: 'mcp-idle',
+        id: DEDUCTION_IDS.mcpIdle,
         severity: 'medium',
         dimension: 'infrastructure',
         title: 'MCP 服务配置了但没有应用到任何工作区',
         detail: `${mcp.length} 个 MCP 服务被标记为“新工作区默认启用”，但启用工作区数为 0。`,
         action: '在目标工作区的 MCP 设置里实际启用，或关闭“新工作区默认启用”以减少配置漂移。',
-        points: pointsFor('infrastructure', infrastructureFindings, ['mcp-idle'])
+        points: pointsFor('infrastructure', infrastructureFindings, [DEDUCTION_IDS.mcpIdle])
       })
     }
   }
