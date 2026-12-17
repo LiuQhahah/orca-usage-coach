@@ -93,7 +93,7 @@ export type UsageReport = {
   coverage: SourceCoverage[]
 }
 
-export const REPORT_SCHEMA_VERSION = 1
+export const REPORT_SCHEMA_VERSION = 2
 
 // ---- Raw data collected from the Orca CLI ------------------------------------------------
 

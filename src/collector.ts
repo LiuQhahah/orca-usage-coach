@@ -131,7 +131,6 @@ function parseAgentFields(value: unknown): AgentFields | null {
   const item = record(value)
   if (!item) return null
   const id = text(item, 'orcaSessionId') || text(item, 'id')
-  if (!id) return null
   return {
     item,
     id,
@@ -145,7 +144,7 @@ function parseAgentFields(value: unknown): AgentFields | null {
 
 function parseAgent(value: unknown): AgentSession | null {
   const fields = parseAgentFields(value)
-  if (!fields) return null
+  if (!fields || !fields.id) return null
   return {
     id: fields.id,
     agent: fields.agent,
@@ -160,11 +159,17 @@ function parseAgent(value: unknown): AgentSession | null {
   }
 }
 
-function parseEmbeddedAgent(value: unknown, worktree: Worktree): AgentSession | null {
+function parseEmbeddedAgent(
+  value: unknown,
+  worktree: Worktree,
+  index: number
+): AgentSession | null {
   const fields = parseAgentFields(value)
   if (!fields) return null
   return {
-    id: fields.id,
+    id:
+      fields.id ||
+      `worktree:${worktree.hostId}:${worktree.id}:embedded:${index}`,
     agent: fields.agent,
     kind: fields.kind,
     state: fields.state,
@@ -273,9 +278,21 @@ type SourceDefinition = {
   args: readonly string[]
   label: string
   source: SourceId
+  listKey: string
 }
 
 type SourceResult = { value: unknown; error?: string }
+
+function payloadArray(
+  value: unknown,
+  key: string
+): { ok: true; items: unknown[] } | { ok: false; detail: string } {
+  const item = record(value)
+  if (!item) return { ok: false, detail: '返回结果不是 JSON 对象' }
+  const items = item[key]
+  if (!Array.isArray(items)) return { ok: false, detail: `缺少 ${key} 数组` }
+  return { ok: true, items }
+}
 
 function sourceIssues(value: unknown): string[] {
   const item = record(value)
@@ -309,14 +326,33 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       key: 'worktrees',
       args: ['worktree', 'ps', '--limit', '10000'],
       label: '工作区',
-      source: 'worktrees'
+      source: 'worktrees',
+      listKey: 'worktrees'
     },
-    { key: 'repos', args: ['repo', 'list'], label: '仓库', source: 'repos' },
-    { key: 'agents', args: ['agent', 'list'], label: 'Agent 会话', source: 'agents' },
-    { key: 'hosts', args: ['host', 'list'], label: '主机', source: 'hosts' },
-    { key: 'automations', args: ['automations', 'list'], label: '自动化', source: 'automations' },
-    { key: 'plugins', args: ['plugin', 'list'], label: '插件', source: 'plugins' },
-    { key: 'mcp', args: ['mcp', 'list'], label: 'MCP', source: 'mcp' }
+    { key: 'repos', args: ['repo', 'list'], label: '仓库', source: 'repos', listKey: 'repos' },
+    {
+      key: 'agents',
+      args: ['agent', 'list'],
+      label: 'Agent 会话',
+      source: 'agents',
+      listKey: 'agents'
+    },
+    { key: 'hosts', args: ['host', 'list'], label: '主机', source: 'hosts', listKey: 'hosts' },
+    {
+      key: 'automations',
+      args: ['automations', 'list'],
+      label: '自动化',
+      source: 'automations',
+      listKey: 'automations'
+    },
+    {
+      key: 'plugins',
+      args: ['plugin', 'list'],
+      label: '插件',
+      source: 'plugins',
+      listKey: 'plugins'
+    },
+    { key: 'mcp', args: ['mcp', 'list'], label: 'MCP', source: 'mcp', listKey: 'servers' }
   ]
 
   const results = await Promise.all(
@@ -325,10 +361,11 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       result: await safe(definition.args, definition.label)
     }))
   )
-  const raw = new Map(results.map((item) => [item.definition.key, item.result.value]))
+  const raw = new Map<string, unknown[]>()
   const coverage: SourceCoverage[] = []
   for (const { definition, result } of results) {
     if (result.error) {
+      raw.set(definition.key, [])
       coverage.push({
         id: definition.source,
         label: definition.label,
@@ -337,6 +374,19 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       })
       continue
     }
+    const payload = payloadArray(result.value, definition.listKey)
+    if (!payload.ok) {
+      raw.set(definition.key, [])
+      coverage.push({
+        id: definition.source,
+        label: definition.label,
+        status: 'failed',
+        detail: payload.detail
+      })
+      warnings.push(`${definition.label} 返回格式异常：${payload.detail}`)
+      continue
+    }
+    raw.set(definition.key, payload.items)
     const issues = sourceIssues(result.value)
     if (issues.length > 0) {
       warnings.push(`${definition.label} 覆盖不完整：${issues.join('；')}`)
@@ -349,21 +399,43 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
     })
   }
 
-  const rawWorktrees = array(record(raw.get('worktrees'))?.worktrees)
+  function markPartial(source: SourceId, detail: string): void {
+    const item = coverage.find((entry) => entry.id === source)
+    if (!item || item.status === 'failed') return
+    if (item.status === 'ok') {
+      item.status = 'partial'
+      item.detail = detail
+    } else if (!item.detail.includes(detail)) {
+      item.detail = item.detail ? `${item.detail}；${detail}` : detail
+    }
+    warnings.push(`${item.label} 覆盖不完整：${detail}`)
+  }
+
+  function droppedDetail(count: number): string {
+    return `有 ${count} 条记录无法解析，已跳过`
+  }
+
+  const rawWorktrees = raw.get('worktrees') ?? []
   const parsedWorktrees = rawWorktrees.map((value) => ({ value, worktree: parseWorktree(value) }))
   const worktrees = compact(parsedWorktrees.map((entry) => entry.worktree))
+  const droppedWorktrees = parsedWorktrees.length - worktrees.length
+  if (droppedWorktrees > 0) markPartial('worktrees', droppedDetail(droppedWorktrees))
   const embeddedAgents: AgentSession[] = []
   for (const { value, worktree } of parsedWorktrees) {
     if (!worktree) continue
     const item = record(value)
     if (!item) continue
-    for (const rawAgent of array(item.agents)) {
-      const agent = parseEmbeddedAgent(rawAgent, worktree)
+    const rawAgents = array(item.agents)
+    for (const [index, rawAgent] of rawAgents.entries()) {
+      const agent = parseEmbeddedAgent(rawAgent, worktree, index)
       if (agent) embeddedAgents.push(agent)
     }
   }
 
-  const agents = compact(array(record(raw.get('agents'))?.agents).map(parseAgent))
+  const rawAgents = raw.get('agents') ?? []
+  const agents = compact(rawAgents.map(parseAgent))
+  const droppedAgents = rawAgents.length - agents.length
+  if (droppedAgents > 0) markPartial('agents', droppedDetail(droppedAgents))
   const agentById = new Map(agents.map((agent) => [agent.id, agent]))
   for (const embedded of embeddedAgents) {
     const existing = agentById.get(embedded.id)
@@ -376,18 +448,34 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
     if (!existing.workspace) existing.workspace = embedded.workspace
     if (!existing.repo) existing.repo = embedded.repo
     if (!existing.hostId) existing.hostId = embedded.hostId
+    if (!existing.state) existing.state = embedded.state
+    if (!existing.title) existing.title = embedded.title
+    if (!existing.agent) existing.agent = embedded.agent
+    if (!existing.kind) existing.kind = embedded.kind
+    if (!existing.updatedAt) existing.updatedAt = embedded.updatedAt
   }
 
-  const repos = compact(array(record(raw.get('repos'))?.repos).map(parseRepo))
-  const hosts = compact(array(record(raw.get('hosts'))?.hosts).map(parseHost))
-  const plugins = compact(array(record(raw.get('plugins'))?.plugins).map(parsePlugin))
-  const mcp = compact(array(record(raw.get('mcp'))?.servers).map(parseMcp))
+  const rawRepos = raw.get('repos') ?? []
+  const repos = compact(rawRepos.map(parseRepo))
+  const droppedRepos = rawRepos.length - repos.length
+  if (droppedRepos > 0) markPartial('repos', droppedDetail(droppedRepos))
+  const rawHosts = raw.get('hosts') ?? []
+  const hosts = compact(rawHosts.map(parseHost))
+  const droppedHosts = rawHosts.length - hosts.length
+  if (droppedHosts > 0) markPartial('hosts', droppedDetail(droppedHosts))
+  const rawPlugins = raw.get('plugins') ?? []
+  const plugins = compact(rawPlugins.map(parsePlugin))
+  const droppedPlugins = rawPlugins.length - plugins.length
+  if (droppedPlugins > 0) markPartial('plugins', droppedDetail(droppedPlugins))
+  const rawMcp = raw.get('mcp') ?? []
+  const mcp = compact(rawMcp.map(parseMcp))
+  const droppedMcp = rawMcp.length - mcp.length
+  if (droppedMcp > 0) markPartial('mcp', droppedDetail(droppedMcp))
 
-  const automationItems = array(record(raw.get('automations'))?.automations)
+  const automationItems = raw.get('automations') ?? []
   const runErrors: string[] = []
   const runIssues: string[] = []
-  const automations = compact(
-    await Promise.all(
+  const parsedAutomations = await Promise.all(
       automationItems.map(async (value) => {
         const item = record(value)
         const id = text(item, 'id')
@@ -418,8 +506,23 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
           pages += 1
           const issues = sourceIssues(page.value)
           if (issues.length > 0) runIssues.push(`${name}：${issues.join('；')}`)
-          runs.push(...compact(array(record(page.value)?.runs).map(parseAutomationRun)))
-          const next = record(page.value)?.nextCursor
+          const pageRecord = record(page.value)
+          const pageRuns = pageRecord?.runs
+          if (!Array.isArray(pageRuns)) {
+            runErrors.push(`${name}：运行记录返回格式异常（缺少 runs 数组）`)
+            failed = true
+            break
+          }
+          const parsedRuns = compact(pageRuns.map(parseAutomationRun))
+          if (parsedRuns.length < pageRuns.length) {
+            runIssues.push(`${name}：有 ${pageRuns.length - parsedRuns.length} 条运行记录无法解析，已跳过`)
+          }
+          runs.push(...parsedRuns)
+          const next = pageRecord?.nextCursor
+          if (next !== undefined && typeof next !== 'string') {
+            runIssues.push(`${name}：分页游标格式异常，已停止翻页`)
+            break
+          }
           if (typeof next !== 'string' || next === '') break
           if (seenCursors.has(next)) {
             runIssues.push(`${name}：运行记录分页游标重复，已停止翻页`)
@@ -436,8 +539,10 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
         }
         return parseAutomation(value, runs, !failed)
       })
-    )
   )
+  const automations = compact(parsedAutomations)
+  const droppedAutomations = automationItems.length - automations.length
+  if (droppedAutomations > 0) markPartial('automations', droppedDetail(droppedAutomations))
   if (coverage.some((item) => item.id === 'automations' && item.status === 'failed')) {
     coverage.push({
       id: 'automation-runs',
@@ -453,6 +558,7 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       status: runErrors.length > 0 ? 'failed' : runIssues.length > 0 ? 'partial' : 'ok',
       detail: details.join('；')
     })
+    if (runErrors.length > 0) warnings.push(`自动化运行记录读取失败：${runErrors.join('；')}`)
     if (runIssues.length > 0) warnings.push(`自动化运行记录覆盖不完整：${runIssues.join('；')}`)
   }
 
