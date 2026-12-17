@@ -6,7 +6,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
 import { sampleReport, sampleSnapshot } from './fixtures'
-import type { UsageSnapshot } from './protocol'
+import type { DimensionId, SourceId, UsageSnapshot } from './protocol'
 
 async function mountWith(
   collect: () => Promise<UsageSnapshot>,
@@ -23,7 +23,7 @@ async function mountWith(
 
 test('scores five dimensions and turns evidence into next actions', () => {
   const report = sampleReport()
-  assert.ok(report.score >= 0 && report.score <= 100)
+  assert.ok((report.score ?? -1) >= 0 && (report.score ?? -1) <= 100)
   assert.equal(report.dimensions.length, 5)
   assert.equal(
     report.dimensions.reduce((sum, dimension) => sum + dimension.weight, 0),
@@ -75,7 +75,10 @@ test('a tidier setup scores higher than the sample', () => {
   healthy.mcp = [{ name: 'notion', enabledForNewWorkspaces: true, enabledWorkspaceCount: 2 }]
 
   const report = analyzeUsage(healthy)
-  assert.ok(report.score > sampleReport().score, `${report.score} should beat ${sampleReport().score}`)
+  const baseline = sampleReport()
+  const score = report.score ?? -1
+  const baselineScore = baseline.score ?? -1
+  assert.ok(score > baselineScore, `${score} should beat ${baselineScore}`)
   assert.equal(
     report.recommendations.some((item) => item.id.startsWith('automation-failing')),
     false
@@ -115,10 +118,304 @@ test('each failing automation gets its own recommendation and failure count', ()
   assert.ok(!(second?.detail ?? '').includes('Nightly dependency check'))
 })
 
+test('automation points and summary use each automation own run list', () => {
+  const baseline = analyzeUsage(sampleSnapshot())
+  const baselineFirst = baseline.recommendations.find(
+    (item) => item.id === 'automation-failing-auto-1'
+  )
+  assert.ok(baselineFirst)
+
+  const snapshot = sampleSnapshot()
+  snapshot.automations.push({
+    ...snapshot.automations[0],
+    id: 'auto-2',
+    name: 'Second failing check',
+    agentId: 'pi',
+    runs: [
+      {
+        number: 1,
+        status: 'dispatch_failed',
+        error: 'boom',
+        errorCode: 'dispatch_failed',
+        output: 'command not found: pi',
+        createdAt: snapshot.generatedAt
+      }
+    ]
+  })
+
+  const report = analyzeUsage(snapshot)
+  const first = report.recommendations.find((item) => item.id === 'automation-failing-auto-1')
+  const second = report.recommendations.find((item) => item.id === 'automation-failing-auto-2')
+  assert.ok(first)
+  assert.ok(second)
+  assert.equal(first.points, baselineFirst.points)
+  assert.ok(second.points > 0)
+
+  const summary = report.dimensions.find((item) => item.id === 'automations')?.summary ?? ''
+  assert.ok(summary.includes('Nightly dependency check 2 次'))
+  assert.ok(summary.includes('Second failing check 1 次'))
+  assert.ok(!summary.includes('失败 3 次'))
+})
+
+test('a session with a repo does not fall back to another repo same-name worktree', () => {
+  const snapshot = sampleSnapshot()
+  const alpha = { ...snapshot.worktrees.find((worktree) => worktree.id === 'w-cedar')! }
+  alpha.id = 'w-alpha'
+  alpha.repo = 'repo-a'
+  alpha.name = 'alpha'
+  const shared = { ...snapshot.worktrees.find((worktree) => worktree.id === 'w-maple')! }
+  shared.id = 'w-shared'
+  shared.repo = 'repo-b'
+  shared.name = 'shared'
+  snapshot.worktrees = [alpha, shared]
+  snapshot.agents = [
+    {
+      ...snapshot.agents.find((agent) => agent.id === 'a-cedar-1')!,
+      id: 'a-unresolved',
+      repo: 'repo-a',
+      workspace: 'shared',
+      worktreeId: '',
+      state: 'working'
+    }
+  ]
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.dimensions.find((item) => item.id === 'workspace')?.score, null)
+  assert.notEqual(report.dimensions.find((item) => item.id === 'agents')?.score, null)
+  assert.notEqual(report.dimensions.find((item) => item.id === 'hygiene')?.score, null)
+  assert.ok(report.warnings.some((warning) => warning.includes('无法匹配到工作区')))
+})
+
+test('duplicate repo and workspace pairs stay unresolved', () => {
+  const snapshot = sampleSnapshot()
+  const base = snapshot.worktrees.find((worktree) => worktree.id === 'w-cedar')!
+  snapshot.worktrees = [
+    { ...base, id: 'w-one', repo: 'same-repo', name: 'duplicate' },
+    { ...base, id: 'w-two', repo: 'same-repo', name: 'duplicate' }
+  ]
+  snapshot.agents = [
+    {
+      ...snapshot.agents.find((agent) => agent.id === 'a-cedar-1')!,
+      id: 'a-duplicate',
+      repo: 'same-repo',
+      workspace: 'duplicate',
+      worktreeId: '',
+      state: 'working'
+    }
+  ]
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.dimensions.find((item) => item.id === 'workspace')?.score, null)
+})
+
+test('duplicate sessions are grouped by worktree id and avoid claiming concurrent writes', () => {
+  const snapshot = sampleSnapshot()
+  const cedar = snapshot.worktrees.find((worktree) => worktree.id === 'w-cedar')!
+  snapshot.worktrees = [cedar]
+  snapshot.agents = [
+    {
+      ...snapshot.agents.find((agent) => agent.id === 'a-cedar-1')!,
+      id: 'a-first',
+      workspace: 'cedar',
+      repo: 'metrics-db',
+      worktreeId: 'w-cedar',
+      state: 'working'
+    },
+    {
+      ...snapshot.agents.find((agent) => agent.id === 'a-cedar-2')!,
+      id: 'a-second',
+      workspace: 'renamed-elsewhere',
+      repo: 'metrics-db',
+      worktreeId: 'w-cedar',
+      state: 'working'
+    }
+  ]
+
+  const report = analyzeUsage(snapshot)
+  const duplicate = report.recommendations.find((item) => item.id === 'duplicate-agents')
+  assert.ok(duplicate)
+  assert.ok((duplicate.detail ?? '').includes('cedar×2'))
+  assert.ok(!(duplicate.detail ?? '').includes('同时写入时'))
+  assert.ok(!(duplicate.action ?? '').includes('只保留一个写者'))
+})
+
+test('wins are withheld when their source is partial', () => {
+  const automationPartial = sampleSnapshot()
+  automationPartial.coverage = automationPartial.coverage.map((item) =>
+    item.id === 'automations' ? { ...item, status: 'partial' as const, detail: 'truncated' } : item
+  )
+  const automationReport = analyzeUsage(automationPartial)
+  assert.equal(
+    automationReport.wins.some((win) => win.includes('定时自动化')),
+    false
+  )
+
+  const worktreesPartial = sampleSnapshot()
+  worktreesPartial.coverage = worktreesPartial.coverage.map((item) =>
+    item.id === 'worktrees' ? { ...item, status: 'partial' as const, detail: 'truncated' } : item
+  )
+  const worktreeReport = analyzeUsage(worktreesPartial)
+  assert.equal(
+    worktreeReport.wins.some((win) => win.includes('非 main worktree')),
+    false
+  )
+})
+
+test('infrastructure score is withheld when active repo sources are partial', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'worktrees' ? { ...item, status: 'partial' as const, detail: 'truncated' } : item
+  )
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  assert.equal(report.dimensions.find((item) => item.id === 'infrastructure')?.score, null)
+  assert.equal(
+    report.recommendations.some((item) => item.dimension === 'infrastructure'),
+    false
+  )
+})
+
+test('partial or failed sources withhold every dependent dimension and recommendation', () => {
+  const sourceDimensions: Record<SourceId, readonly DimensionId[]> = {
+    worktrees: ['workspace', 'agents', 'hygiene', 'infrastructure'],
+    agents: ['workspace', 'agents', 'hygiene', 'infrastructure'],
+    automations: ['automations'],
+    'automation-runs': ['automations'],
+    repos: ['infrastructure'],
+    hosts: ['infrastructure'],
+    mcp: ['infrastructure'],
+    plugins: []
+  }
+
+  for (const status of ['partial', 'failed'] as const) {
+    for (const [source, withheld] of Object.entries(sourceDimensions) as [
+      SourceId,
+      readonly DimensionId[]
+    ][]) {
+      const snapshot = sampleSnapshot()
+      snapshot.coverage = snapshot.coverage.map((item) =>
+        item.id === source ? { ...item, status, detail: 'test gap' } : item
+      )
+
+      const report = analyzeUsage(snapshot)
+      for (const dimension of report.dimensions) {
+        assert.equal(
+          dimension.score === null,
+          withheld.includes(dimension.id),
+          `${source} ${status}: ${dimension.id} score`
+        )
+      }
+      for (const recommendation of report.recommendations) {
+        assert.equal(
+          withheld.includes(recommendation.dimension),
+          false,
+          `${source} ${status}: ${recommendation.id}`
+        )
+      }
+      assert.equal(report.score === null, withheld.length > 0, `${source} ${status}: total score`)
+      assert.equal(report.confidence, 'partial', `${source} ${status}: confidence`)
+    }
+  }
+})
+
+test('recommends creating an isolated worktree when only main worktrees exist', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.worktrees = snapshot.worktrees.filter((worktree) => worktree.isMain)
+  snapshot.agents = [
+    {
+      ...snapshot.agents.find((agent) => agent.id === 'a-atlas')!,
+      state: 'working'
+    }
+  ]
+
+  const report = analyzeUsage(snapshot)
+  const recommendation = report.recommendations.find(
+    (item) => item.id === 'no-non-main-worktrees'
+  )
+  assert.ok(recommendation)
+  assert.ok((recommendation.action ?? '').includes('orca worktree create'))
+})
+
+test('recommends starting an agent and handling unread worktrees', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.agents = snapshot.agents.map((agent) => ({ ...agent, state: 'done' }))
+  snapshot.worktrees = snapshot.worktrees.map((worktree) => ({ ...worktree, unread: true }))
+
+  const report = analyzeUsage(snapshot)
+  const noActive = report.recommendations.find((item) => item.id === 'agent-no-active')
+  const unread = report.recommendations.find((item) => item.id === 'workspace-unread')
+  assert.ok(noActive)
+  assert.ok(unread)
+  assert.ok((unread.action ?? '').includes('--read'))
+})
+
+test('stale workspace cleanup advice starts with a preview', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.worktrees = snapshot.worktrees.map((worktree) =>
+    worktree.id === 'w-maple'
+      ? { ...worktree, status: 'active', lastActivityAt: snapshot.generatedAt - 10 * 24 * 60 * 60 * 1000 }
+      : worktree
+  )
+
+  const report = analyzeUsage(snapshot)
+  const recommendation = report.recommendations.find((item) => item.id === 'stale-workspaces')
+  assert.ok(recommendation)
+  assert.ok((recommendation.action ?? '').startsWith('orca workspace cleanup preview --json'))
+})
+
+test('collector merges embedded worktree agents and fills missing agent fields', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    if (args.join(' ') === 'worktree ps --limit 10000') {
+      return {
+        worktrees: [
+          {
+            worktreeId: 'w1',
+            repo: 'demo',
+            hostId: 'h1',
+            displayName: 'feature',
+            isMainWorktree: false,
+            agents: [
+              { orcaSessionId: 's1', agentType: 'codex', state: 'waiting', taskTitle: 'Review' },
+              { orcaSessionId: 's2', agent: 'codex', title: 'Build' }
+            ]
+          }
+        ]
+      }
+    }
+    if (args.join(' ') === 'agent list') {
+      return {
+        agents: [{ orcaSessionId: 's1', agent: 'dsh', state: 'working' }]
+      }
+    }
+    return {}
+  })
+
+  const merged = snapshot.agents.find((agent) => agent.id === 's1')
+  const embedded = snapshot.agents.find((agent) => agent.id === 's2')
+  assert.equal(snapshot.agents.length, 2)
+  assert.equal(merged?.worktreeId, 'w1')
+  assert.equal(merged?.workspace, 'feature')
+  assert.equal(merged?.repo, 'demo')
+  assert.equal(merged?.hostId, 'h1')
+  assert.equal(embedded?.title, 'Build')
+  assert.equal(embedded?.worktreeId, 'w1')
+})
+
+test('collector records automation-runs coverage when automations list fails', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    if (args.join(' ') === 'automations list') throw new Error('automations unavailable')
+    return {}
+  })
+  const coverage = snapshot.coverage.find((item) => item.id === 'automation-runs')
+  assert.ok(coverage)
+  assert.equal(coverage.status, 'failed')
+})
+
 test('collector maps Orca CLI payloads and survives one failing source', async () => {
   const runner = async (args: readonly string[]): Promise<unknown> => {
     const key = args.join(' ')
-    if (key === 'worktree ps') {
+    if (key === 'worktree ps --limit 10000') {
       return {
         worktrees: [
           {
@@ -184,7 +481,7 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
         ]
       }
     }
-    if (key === 'automations runs --id a1 --limit 6') {
+    if (key === 'automations runs --id a1 --limit 100') {
       return {
         runs: [
           {
@@ -217,9 +514,6 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
         servers: [{ name: 'notion', enabledForNewWorkspaces: true, enabledWorkspaceCount: 1 }]
       }
     }
-    if (key === 'agent installed') {
-      return { agents: [{ id: 'dsh' }, { id: 'pi' }] }
-    }
     throw new Error(`unexpected command: ${key}`)
   }
 
@@ -232,8 +526,44 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
   assert.equal(snapshot.agents[0].agent, 'dsh')
   assert.equal(snapshot.automations[0].runs[0].status, 'dispatch_failed')
   assert.ok(snapshot.automations[0].runs[0].output.includes('command not found'))
-  assert.deepEqual(snapshot.installedAgents, ['dsh', 'pi'])
   assert.deepEqual(snapshot.warnings, [])
+})
+
+test('a failed source withholds the total score instead of scoring it as empty', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'worktrees'
+      ? { ...item, status: 'failed' as const, detail: 'git unavailable' }
+      : item
+  )
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'partial')
+  assert.equal(report.dimensions.find((item) => item.id === 'workspace')?.score, null)
+})
+
+test('no usage is insufficient rather than a low score', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.worktrees = []
+  snapshot.agents = []
+  snapshot.automations = []
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'insufficient')
+  assert.ok(report.dimensions.every((item) => item.score === null))
+  assert.equal(report.recommendations.length, 0)
+})
+
+test('collector records a truncated page as partial coverage', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    if (args.join(' ') === 'worktree ps --limit 10000') {
+      return { worktrees: [], truncated: true, totalCount: 12000 }
+    }
+    return {}
+  })
+  const coverage = snapshot.coverage.find((item) => item.id === 'worktrees')
+  assert.equal(coverage?.status, 'partial')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('截断')))
 })
 
 test('collector reports a missing source as a warning', async () => {
@@ -260,6 +590,22 @@ test('worker serves the stored report without rescanning', async () => {
   assert.equal(scans, 0)
   assert.equal(answer.score, report.score)
   assert.deepEqual(answer.dimensions.map((dimension) => dimension.id), report.dimensions.map((dimension) => dimension.id))
+  await worker.deactivate()
+})
+
+test('a report stored with an older schema is rescanned', async () => {
+  const main = await import('./worker')
+  const old = { ...sampleReport(), schemaVersion: 0 }
+  let scans = 0
+  const worker = await mountWith(
+    async () => {
+      scans += 1
+      return sampleSnapshot()
+    },
+    { [main.REPORT_KEY]: old }
+  )
+  await worker.request('usage.get')
+  assert.equal(scans, 1)
   await worker.deactivate()
 })
 
@@ -293,4 +639,347 @@ test('usage.refresh rescans, replaces the stored report, and posts it to open pa
   const persisted = await worker.request('usage.get')
   assert.equal(persisted.score, answer.score)
   await worker.deactivate()
+})
+
+test('main worktree advice counts sessions per worktree', () => {
+  const snapshot = sampleSnapshot()
+  const atlas = snapshot.agents.find((agent) => agent.id === 'a-atlas')!
+  snapshot.agents.push(
+    { ...atlas, id: 'a-atlas-2', state: 'working' },
+    {
+      ...atlas,
+      id: 'a-data',
+      workspace: 'main',
+      repo: 'data-platform',
+      worktreeId: 'w-data',
+      state: 'working'
+    }
+  )
+
+  const report = analyzeUsage(snapshot)
+  const recommendation = report.recommendations.find(
+    (item) => item.id === 'main-worktree-agents'
+  )
+  assert.ok(recommendation)
+  assert.ok((recommendation.detail ?? '').includes('Atlas×2'))
+  assert.ok((recommendation.detail ?? '').includes('main×1'))
+})
+
+test('remote host advice uses the supported host rm command', () => {
+  const report = sampleReport()
+  const recommendation = report.recommendations.find((item) => item.id === 'remote-hosts')
+  assert.ok(recommendation)
+  assert.ok(
+    (recommendation.action ?? '').includes('orca host rm --host ssh:<target-id>')
+  )
+  assert.ok(!(recommendation.action ?? '').includes('orca host rm <name>'))
+})
+
+test('a missing coverage entry makes its dependent dimension unavailable', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.filter((item) => item.id !== 'mcp')
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.dimensions.find((item) => item.id === 'infrastructure')?.score,
+    null
+  )
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'partial')
+})
+
+test('collector follows automation run pagination until nextCursor is exhausted', async () => {
+  const calls: string[] = []
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    calls.push(key)
+    if (key === 'automations list') {
+      return {
+        automations: [{ id: 'a1', name: 'Daily check', enabled: true }]
+      }
+    }
+    if (key === 'automations runs --id a1 --limit 100') {
+      return {
+        runs: [
+          { runNumber: 2, status: 'completed', error: '', createdAt: 20 },
+          { runNumber: 1, status: 'dispatch_failed', error: 'boom', createdAt: 10 }
+        ],
+        nextCursor: 'page-2'
+      }
+    }
+    if (key === 'automations runs --id a1 --limit 100 --cursor page-2') {
+      return {
+        runs: [{ runNumber: 0, status: 'dispatch_failed', error: 'older', createdAt: 0 }],
+        nextCursor: null
+      }
+    }
+    if (key === 'worktree ps --limit 10000') return { worktrees: [] }
+    if (key === 'repo list') return { repos: [] }
+    if (key === 'agent list') return { agents: [] }
+    if (key === 'host list') return { hosts: [] }
+    if (key === 'plugin list') return { plugins: [] }
+    if (key === 'mcp list') return { servers: [] }
+    return {}
+  })
+
+  const runs = snapshot.automations[0]?.runs ?? []
+  assert.equal(runs.length, 3)
+  assert.deepEqual(
+    runs.map((run) => run.number),
+    [2, 1, 0]
+  )
+  const coverage = snapshot.coverage.find((item) => item.id === 'automation-runs')
+  assert.equal(coverage?.status, 'ok')
+  assert.equal(snapshot.warnings.length, 0)
+  assert.equal(
+    calls.filter((call) => call.startsWith('automations runs')).length,
+    2
+  )
+})
+
+test('automation scoring uses the six most recent runs', () => {
+  const snapshot = sampleSnapshot()
+  const automation = snapshot.automations[0]
+  const makeRun = (number: number, status: string, error: string, ageDays: number) => ({
+    number,
+    status,
+    error,
+    errorCode: '',
+    output: '',
+    createdAt: snapshot.generatedAt - ageDays * 24 * 60 * 60 * 1000
+  })
+  automation.runs = [
+    ...Array.from({ length: 6 }, (_, index) =>
+      makeRun(100 - index, 'completed', '', index)
+    ),
+    makeRun(1, 'dispatch_failed', 'old failure', 30)
+  ]
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.recommendations.some((item) => item.id === 'automation-failing-auto-1'),
+    false
+  )
+})
+
+test('collector marks malformed payloads and missing run pages as failed', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'automations list') {
+      return { automations: [{ id: 'a1', name: 'Daily check' }] }
+    }
+    if (key === 'automations runs --id a1 --limit 100') {
+      return {
+        runs: [{ runNumber: 1, status: 'completed', error: '', createdAt: 10 }],
+        nextCursor: 'page-2'
+      }
+    }
+    if (key === 'automations runs --id a1 --limit 100 --cursor page-2') return {}
+    if (key === 'agent list') return {}
+    if (key === 'worktree ps --limit 10000') return { worktrees: [] }
+    if (key === 'repo list') return { repos: [] }
+    if (key === 'host list') return { hosts: [] }
+    if (key === 'plugin list') return { plugins: [] }
+    if (key === 'mcp list') return { servers: [] }
+    return {}
+  })
+
+  assert.equal(snapshot.coverage.find((item) => item.id === 'agents')?.status, 'failed')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('Agent 会话 返回格式异常')))
+  const runsCoverage = snapshot.coverage.find((item) => item.id === 'automation-runs')
+  assert.equal(runsCoverage?.status, 'failed')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('缺少 runs 数组')))
+})
+
+test('collector marks malformed rows as partial coverage', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      return { worktrees: [{ repo: 'broken-without-id' }] }
+    }
+    if (key === 'repo list') return { repos: [] }
+    if (key === 'agent list') return { agents: [] }
+    if (key === 'host list') return { hosts: [] }
+    if (key === 'automations list') return { automations: [] }
+    if (key === 'plugin list') return { plugins: [] }
+    if (key === 'mcp list') return { servers: [] }
+    return {}
+  })
+  assert.equal(snapshot.coverage.find((item) => item.id === 'worktrees')?.status, 'partial')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('1 条记录无法解析')))
+})
+
+test('worker rescans a same-schema report whose nested fields are malformed', async () => {
+  const main = await import('./worker')
+  const broken = {
+    ...sampleReport(),
+    dimensions: [{ id: 'workspace' }]
+  } as unknown as JsonValue
+  let scans = 0
+  const worker = await mountWith(
+    async () => {
+      scans += 1
+      return sampleSnapshot()
+    },
+    { [main.REPORT_KEY]: broken }
+  )
+  const answer = await worker.request('usage.get')
+  assert.equal(scans, 1)
+  assert.equal(answer.dimensions.length, 5)
+  await worker.deactivate()
+})
+
+test('worktree resolution scopes duplicate ids and names by host', () => {
+  const snapshot = sampleSnapshot()
+  const base = snapshot.worktrees.find((worktree) => worktree.id === 'w-cedar')!
+  snapshot.worktrees = [
+    { ...base, id: 'w-shared', hostId: 'h2', repo: 'repo-b', name: 'shared' },
+    { ...base, id: 'w-shared', hostId: 'h1', repo: 'repo-a', name: 'shared' }
+  ]
+  snapshot.agents = [
+    {
+      ...snapshot.agents[0],
+      id: 'a-h1',
+      hostId: 'h1',
+      worktreeId: 'w-shared',
+      repo: '',
+      workspace: 'shared',
+      state: 'working'
+    },
+    {
+      ...snapshot.agents[1],
+      id: 'a-h2',
+      hostId: 'h2',
+      worktreeId: 'w-shared',
+      repo: '',
+      workspace: 'shared',
+      state: 'working'
+    }
+  ]
+
+  const byIdReport = analyzeUsage(snapshot)
+  assert.notEqual(byIdReport.dimensions.find((item) => item.id === 'workspace')?.score, null)
+  assert.ok(!byIdReport.recommendations.some((item) => item.id === 'duplicate-agents'))
+
+  snapshot.agents = snapshot.agents.map((agent) => ({ ...agent, worktreeId: '' }))
+  const byNameReport = analyzeUsage(snapshot)
+  assert.notEqual(byNameReport.dimensions.find((item) => item.id === 'workspace')?.score, null)
+})
+
+test('active sessions count the repo of their resolved worktree', () => {
+  const snapshot = sampleSnapshot()
+  const atlas = snapshot.agents.find((agent) => agent.id === 'a-atlas')!
+  atlas.repo = ''
+  const report = analyzeUsage(snapshot)
+  const recommendation = report.recommendations.find((item) => item.id === 'repo-setup-hooks')
+  assert.ok(recommendation)
+  assert.ok(recommendation.detail.includes('会用到的 5 个仓库'))
+})
+
+test('an unresolved active session suppresses the multi-agent win', () => {
+  const snapshot = sampleSnapshot()
+  const base = snapshot.agents[0]
+  snapshot.agents = [
+    {
+      ...base,
+      id: 'a-resolved',
+      hostId: 'local',
+      worktreeId: 'w-cedar',
+      repo: 'metrics-db',
+      workspace: 'cedar',
+      state: 'working'
+    },
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...base,
+      id: `a-unresolved-${index}`,
+      hostId: 'local',
+      worktreeId: 'missing',
+      repo: '',
+      workspace: 'nowhere',
+      state: 'working' as const
+    }))
+  ]
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.dimensions.find((item) => item.id === 'workspace')?.score, null)
+  assert.ok(!report.wins.some((win) => win.includes('多 agent 工作流')))
+})
+
+test('collector keeps embedded sessions without ids and fills blank state', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      return {
+        worktrees: [
+          {
+            worktreeId: 'w1',
+            repo: 'demo',
+            hostId: 'local',
+            displayName: 'feature',
+            agents: [
+              { agent: 'dsh', state: 'working', title: 'No id' },
+              { orcaSessionId: 's1', state: 'working' }
+            ]
+          }
+        ]
+      }
+    }
+    if (key === 'agent list') return { agents: [{ orcaSessionId: 's1', state: '', title: '' }] }
+    if (key === 'repo list') return { repos: [] }
+    if (key === 'host list') return { hosts: [] }
+    if (key === 'automations list') return { automations: [] }
+    if (key === 'plugin list') return { plugins: [] }
+    if (key === 'mcp list') return { servers: [] }
+    return {}
+  })
+
+  const synthetic = snapshot.agents.find((agent) =>
+    agent.id.startsWith('worktree:local:w1:embedded:0')
+  )
+  assert.ok(synthetic)
+  assert.equal(synthetic.state, 'working')
+  assert.equal(snapshot.agents.find((agent) => agent.id === 's1')?.state, 'working')
+})
+
+test('a failed source does not show a zero-valued metric', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'agents' ? { ...item, status: 'failed', detail: 'unavailable' } : item
+  )
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.metrics.find((metric) => metric.label === 'Agent 会话')?.value, '数据不可用')
+})
+
+test('recommendation points equal the score recovered by removing its finding', () => {
+  const snapshot = sampleSnapshot()
+  const before = analyzeUsage(snapshot)
+  const recommendation = before.recommendations.find(
+    (item) => item.id === 'automation-failing-auto-1'
+  )
+  assert.ok(recommendation)
+  const fixed = JSON.parse(JSON.stringify(snapshot)) as UsageSnapshot
+  fixed.automations[0].runs = fixed.automations[0].runs.map((run) => ({
+    ...run,
+    status: 'completed',
+    error: '',
+    errorCode: '',
+    output: ''
+  }))
+  const after = analyzeUsage(fixed)
+  assert.equal(recommendation.points, (after.score ?? 0) - (before.score ?? 0))
+})
+
+test('recommendation points are zero when the dimension is already at the floor', () => {
+  const snapshot = sampleSnapshot()
+  const base = snapshot.automations[0]
+  snapshot.automations = Array.from({ length: 5 }, (_, index) => ({
+    ...base,
+    id: `auto-${index}`,
+    name: `Failing check ${index}`
+  }))
+  const report = analyzeUsage(snapshot)
+  const recommendations = report.recommendations.filter((item) =>
+    item.id.startsWith('automation-failing-')
+  )
+  assert.ok(recommendations.length > 0)
+  assert.ok(recommendations.every((item) => item.points === 0))
 })

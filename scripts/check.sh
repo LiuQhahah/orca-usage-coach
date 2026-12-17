@@ -5,6 +5,23 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
+readme_commands() {
+  awk '
+    /^```sh$/ { inside = 1; next }
+    /^```$/ { inside = 0; next }
+    inside { print }
+  ' "$1"
+}
+
+if [ "$(grep -c '^## ' README.md)" -ne "$(grep -c '^## ' README.zh-CN.md)" ]; then
+  echo "README.md and README.zh-CN.md must have the same number of sections." >&2
+  exit 1
+fi
+if [ "$(readme_commands README.md)" != "$(readme_commands README.zh-CN.md)" ]; then
+  echo "README.md and README.zh-CN.md must have identical shell command blocks." >&2
+  exit 1
+fi
+
 orca plugin types .
 orca plugin validate .
 orca plugin test .
@@ -21,4 +38,4 @@ else
   export npm_config_logs_dir="$cache_root/logs"
   set -- npx --yes -p typescript@5.9.3 tsc
 fi
-"$@" -p .
+"$@" -p . --noEmit --noUnusedLocals --noUnusedParameters
