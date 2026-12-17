@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-An Orca plugin that reads your local Orca usage, scores five dimensions on a 0–100 scale, points out what is going well, and ranks concrete improvements.
+An Orca plugin that reads your local Orca usage, scores five dimensions on a 0–100 scale, points out what is going well, and ranks concrete improvements. When a source is missing or incomplete, the report shows that data gap instead of pretending the source was empty.
 
 Data stays on your machine: everything is read through the local `orca` CLI and the latest report is stored in the plugin's own storage. No external service is contacted.
 
@@ -36,13 +36,19 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 
 | Dimension | Weight | Signals |
 | --- | --- | --- |
-| Workspace isolation | 25% | non-main worktrees, agents on main, parallel sessions in one workspace, status and comments |
-| Agent collaboration | 20% | session count, working/waiting/blocked, agent types, concurrent writers in one workspace |
-| Automation reliability | 20% | enabled automations, recent failures, failure output (for example `command not found`) |
-| Configuration & integration | 15% | setup/archive hooks on repos in active use, remote host connections, MCP enablement, plugins |
-| Daily tidiness | 20% | non-main worktrees idle for 7 days, inactive worktrees left behind, comment coverage, terminal count |
+| Workspace isolation | 25% | non-main worktrees, active agent sessions on main, parallel active sessions in one workspace |
+| Agent collaboration | 20% | active vs historical sessions, working/waiting/blocked states, agent types |
+| Automation reliability | 20% | enabled automations, per-automation failed runs, failure output (for example `command not found`) |
+| Configuration & integration | 15% | setup/archive hooks on repos in active use, remote host connections, MCP enablement |
+| Daily tidiness | 20% | non-main worktrees idle for 7 days, inactive worktrees left behind, status/comment coverage, terminal count |
 
-The score is a **nudge, not an audit**: it rewards reproducible isolation, reliable automation, and clean handoffs, not simply opening more terminals.
+## How scoring works
+
+- Each dimension starts at 100. A rule deducts points only when its signal is present in the snapshot; the panel lists those deductions under the dimension.
+- The total is the weighted sum of dimension scores. Recommendations carry the overall points they are expected to recover, and are ranked by that impact.
+- A failed or incomplete source (missing CLI output, a truncated page, omitted hosts) is marked in the report. If any dimension has no trustworthy data, the total score is withheld (`NA`) and recommendations that depend on that data are suppressed.
+- A report with no usable Orca usage is `insufficient`, not a low score. A stored report created by an older report schema is rescanned.
+- The score is a **nudge, not an audit**: it rewards reproducible isolation, reliable automation, and clean handoffs, not simply opening more terminals.
 
 ## Development
 
@@ -52,7 +58,7 @@ The score is a **nudge, not an audit**: it rewards reproducible isolation, relia
 
 The script runs `orca plugin types .`, `orca plugin validate .`, `orca plugin test .`, `orca plugin check .` and a TypeScript check. For TypeScript it uses an installed `tsc` when available; otherwise it uses a pinned TypeScript version through `npx`, with the npm cache under the system temporary directory so the global npm cache is not touched.
 
-`orca plugin check` renders the panel with the fixed report in `src/panel.check.ts` and does not depend on the live CLI. The real data path runs when the worker opens the panel without a cached report, or when you click **Rescan**.
+`orca plugin check` renders the panel with the deterministic report in `src/fixtures.ts` and does not depend on the live CLI. The real data path runs when the worker opens the panel without a cached report, or when you click **Rescan**.
 
 ## Load locally in Orca
 
@@ -81,17 +87,18 @@ orca plugin dev request . usage.refresh
 
 ## Files
 
-- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, `mcp list`, and `agent installed`; a failing source becomes a warning.
+- `src/collector.ts`: collects a snapshot through `orca worktree ps`, `repo list`, `agent list`, `host list`, `automations list/runs`, `plugin list`, `mcp list`, and `agent installed`. Every source gets coverage (`ok` / `partial` / `failed`); truncated pages and omitted hosts are recorded. Agent sessions embedded in worktree rows are merged with `agent list` so sessions outside the current host's agent list are not silently lost.
 - `src/analyzer.ts`: pure scoring and advice; no Orca API dependency, testable with fixed snapshots.
-- `src/worker.ts`: registers `usage.get` / `usage.refresh`; reads the cached report from plugin storage, scans when absent, and always rescans on refresh.
-- `src/panel.tsx`: score, dimension bars, collapsible recommendations, wins, and key signals.
+- `src/worker.ts`: registers `usage.get` / `usage.refresh`; reads the cached report from plugin storage only when its schema is current, scans when absent, and always rescans on refresh.
+- `src/panel.tsx`: score or data-gap state, dimension bars with deductions, collapsible recommendations, wins, and key signals.
 - `src/fixtures.ts`: deterministic sample data for tests and `panel.check.ts`.
 - `src/protocol.ts`: shared worker/panel data contract and Orca request declarations.
 
 ## Notes
 
 - Setup/archive script coverage counts only repos in active use (non-main git worktrees or repos with agent sessions), so it is not diluted by dormant repositories.
-- For each enabled automation, the run output is checked for `command not found: <agent>`, so the report can name "agent missing / not on PATH" directly.
+- Failing automations use each automation's own run list; the report can name "agent missing / not on PATH" when that automation's output contains `command not found: <agent>`.
+- Cleanup advice starts with `orca workspace cleanup preview --json`; the preview decides what Orca would actually remove, so the report does not assume every inactive worktree is removable.
 - Scores change with Orca state; the panel button forces a fresh scan. If the CLI is temporarily unavailable, the panel shows the failure instead of silently overwriting new results with stale data.
 
 ## License

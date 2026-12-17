@@ -3,12 +3,39 @@ export type Severity = 'critical' | 'high' | 'medium' | 'low'
 
 export type DimensionId = 'workspace' | 'agents' | 'automations' | 'infrastructure' | 'hygiene'
 
+export type Confidence = 'complete' | 'partial' | 'insufficient'
+
+export type Deduction = {
+  id: string
+  label: string
+  points: number
+}
+
 export type Dimension = {
   id: DimensionId
   label: string
-  score: number
+  score: number | null
   weight: number
   summary: string
+  findings: Deduction[]
+}
+
+export type SourceId =
+  | 'worktrees'
+  | 'agents'
+  | 'automations'
+  | 'automation-runs'
+  | 'repos'
+  | 'hosts'
+  | 'plugins'
+  | 'mcp'
+  | 'installed'
+
+export type SourceCoverage = {
+  id: SourceId
+  label: string
+  status: 'ok' | 'partial' | 'failed'
+  detail: string
 }
 
 export type Recommendation = {
@@ -18,6 +45,8 @@ export type Recommendation = {
   title: string
   detail: string
   action: string
+  /** Estimated overall points recovered by resolving this recommendation. */
+  points: number
 }
 
 export type Metric = {
@@ -26,23 +55,29 @@ export type Metric = {
 }
 
 export type UsageReport = {
+  schemaVersion: number
   generatedAt: number
-  score: number
-  grade: 'A' | 'B' | 'C' | 'D'
+  score: number | null
+  grade: 'A' | 'B' | 'C' | 'D' | 'NA'
   gradeLabel: string
+  confidence: Confidence
   headline: string
   dimensions: Dimension[]
   recommendations: Recommendation[]
   wins: string[]
   metrics: Metric[]
   warnings: string[]
+  coverage: SourceCoverage[]
 }
+
+export const REPORT_SCHEMA_VERSION = 1
 
 // ---- Raw data collected from the Orca CLI ------------------------------------------------
 
 export type Worktree = {
   id: string
   repo: string
+  hostId: string
   name: string
   path: string
   kind: string
@@ -68,6 +103,7 @@ export type AgentSession = {
   workspace: string
   repo: string
   hostId: string
+  worktreeId: string
   updatedAt: number
 }
 
@@ -89,6 +125,7 @@ export type Automation = {
   workspace: string
   rrule: string
   lastRunAt: number
+  runsAvailable: boolean
   runs: AutomationRun[]
 }
 
@@ -134,6 +171,7 @@ export type UsageSnapshot = {
   plugins: PluginInfo[]
   mcp: McpInfo[]
   installedAgents: string[]
+  coverage: SourceCoverage[]
   warnings: string[]
 }
 
