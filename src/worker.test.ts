@@ -6,7 +6,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
 import { sampleReport, sampleSnapshot } from './fixtures'
-import type { UsageSnapshot } from './protocol'
+import type { DimensionId, SourceId, UsageSnapshot } from './protocol'
 
 async function mountWith(
   collect: () => Promise<UsageSnapshot>,
@@ -272,6 +272,49 @@ test('infrastructure score is withheld when active repo sources are partial', ()
     report.recommendations.some((item) => item.dimension === 'infrastructure'),
     false
   )
+})
+
+test('partial or failed sources withhold every dependent dimension and recommendation', () => {
+  const sourceDimensions: Record<SourceId, readonly DimensionId[]> = {
+    worktrees: ['workspace', 'agents', 'hygiene', 'infrastructure'],
+    agents: ['workspace', 'agents', 'hygiene', 'infrastructure'],
+    automations: ['automations'],
+    'automation-runs': ['automations'],
+    repos: ['infrastructure'],
+    hosts: ['infrastructure'],
+    mcp: ['infrastructure'],
+    plugins: []
+  }
+
+  for (const status of ['partial', 'failed'] as const) {
+    for (const [source, withheld] of Object.entries(sourceDimensions) as [
+      SourceId,
+      readonly DimensionId[]
+    ][]) {
+      const snapshot = sampleSnapshot()
+      snapshot.coverage = snapshot.coverage.map((item) =>
+        item.id === source ? { ...item, status, detail: 'test gap' } : item
+      )
+
+      const report = analyzeUsage(snapshot)
+      for (const dimension of report.dimensions) {
+        assert.equal(
+          dimension.score === null,
+          withheld.includes(dimension.id),
+          `${source} ${status}: ${dimension.id} score`
+        )
+      }
+      for (const recommendation of report.recommendations) {
+        assert.equal(
+          withheld.includes(recommendation.dimension),
+          false,
+          `${source} ${status}: ${recommendation.id}`
+        )
+      }
+      assert.equal(report.score === null, withheld.length > 0, `${source} ${status}: total score`)
+      assert.equal(report.confidence, 'partial', `${source} ${status}: confidence`)
+    }
+  }
 })
 
 test('recommends creating an isolated worktree when only main worktrees exist', () => {
