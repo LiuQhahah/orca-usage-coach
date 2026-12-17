@@ -180,7 +180,9 @@ test('a session with a repo does not fall back to another repo same-name worktre
   ]
 
   const report = analyzeUsage(snapshot)
-  assert.equal(report.dimensions.find((item) => item.id === 'agents')?.score, null)
+  assert.equal(report.dimensions.find((item) => item.id === 'workspace')?.score, null)
+  assert.notEqual(report.dimensions.find((item) => item.id === 'agents')?.score, null)
+  assert.notEqual(report.dimensions.find((item) => item.id === 'hygiene')?.score, null)
   assert.ok(report.warnings.some((warning) => warning.includes('无法匹配到工作区')))
 })
 
@@ -479,7 +481,7 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
         ]
       }
     }
-    if (key === 'automations runs --id a1 --limit 6') {
+    if (key === 'automations runs --id a1 --limit 100') {
       return {
         runs: [
           {
@@ -637,4 +639,118 @@ test('usage.refresh rescans, replaces the stored report, and posts it to open pa
   const persisted = await worker.request('usage.get')
   assert.equal(persisted.score, answer.score)
   await worker.deactivate()
+})
+
+test('main worktree advice counts sessions per worktree', () => {
+  const snapshot = sampleSnapshot()
+  const atlas = snapshot.agents.find((agent) => agent.id === 'a-atlas')!
+  snapshot.agents.push(
+    { ...atlas, id: 'a-atlas-2', state: 'working' },
+    {
+      ...atlas,
+      id: 'a-data',
+      workspace: 'main',
+      repo: 'data-platform',
+      worktreeId: 'w-data',
+      state: 'working'
+    }
+  )
+
+  const report = analyzeUsage(snapshot)
+  const recommendation = report.recommendations.find(
+    (item) => item.id === 'main-worktree-agents'
+  )
+  assert.ok(recommendation)
+  assert.ok((recommendation.detail ?? '').includes('Atlas×2'))
+  assert.ok((recommendation.detail ?? '').includes('main×1'))
+})
+
+test('remote host advice uses the supported host rm command', () => {
+  const report = sampleReport()
+  const recommendation = report.recommendations.find((item) => item.id === 'remote-hosts')
+  assert.ok(recommendation)
+  assert.ok(
+    (recommendation.action ?? '').includes('orca host rm --host ssh:<target-id>')
+  )
+  assert.ok(!(recommendation.action ?? '').includes('orca host rm <name>'))
+})
+
+test('a missing coverage entry makes its dependent dimension unavailable', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.filter((item) => item.id !== 'mcp')
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.dimensions.find((item) => item.id === 'infrastructure')?.score,
+    null
+  )
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'partial')
+})
+
+test('collector follows automation run pagination until nextCursor is exhausted', async () => {
+  const calls: string[] = []
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    calls.push(key)
+    if (key === 'automations list') {
+      return {
+        automations: [{ id: 'a1', name: 'Daily check', enabled: true }]
+      }
+    }
+    if (key === 'automations runs --id a1 --limit 100') {
+      return {
+        runs: [
+          { runNumber: 2, status: 'completed', error: '', createdAt: 20 },
+          { runNumber: 1, status: 'dispatch_failed', error: 'boom', createdAt: 10 }
+        ],
+        nextCursor: 'page-2'
+      }
+    }
+    if (key === 'automations runs --id a1 --limit 100 --cursor page-2') {
+      return {
+        runs: [{ runNumber: 0, status: 'dispatch_failed', error: 'older', createdAt: 0 }]
+      }
+    }
+    return {}
+  })
+
+  const runs = snapshot.automations[0]?.runs ?? []
+  assert.equal(runs.length, 3)
+  assert.deepEqual(
+    runs.map((run) => run.number),
+    [2, 1, 0]
+  )
+  const coverage = snapshot.coverage.find((item) => item.id === 'automation-runs')
+  assert.equal(coverage?.status, 'ok')
+  assert.equal(snapshot.warnings.length, 0)
+  assert.equal(
+    calls.filter((call) => call.startsWith('automations runs')).length,
+    2
+  )
+})
+
+test('automation scoring uses the six most recent runs', () => {
+  const snapshot = sampleSnapshot()
+  const automation = snapshot.automations[0]
+  const makeRun = (number: number, status: string, error: string, ageDays: number) => ({
+    number,
+    status,
+    error,
+    errorCode: '',
+    output: '',
+    createdAt: snapshot.generatedAt - ageDays * 24 * 60 * 60 * 1000
+  })
+  automation.runs = [
+    ...Array.from({ length: 6 }, (_, index) =>
+      makeRun(100 - index, 'completed', '', index)
+    ),
+    makeRun(1, 'dispatch_failed', 'old failure', 30)
+  ]
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.recommendations.some((item) => item.id === 'automation-failing-auto-1'),
+    false
+  )
 })
