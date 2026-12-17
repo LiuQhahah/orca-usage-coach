@@ -114,41 +114,63 @@ function parseWorktree(value: unknown): Worktree | null {
   }
 }
 
-function parseAgent(value: unknown): AgentSession | null {
+type AgentFields = {
+  item: Record<string, unknown>
+  id: string
+  agent: string
+  kind: string
+  state: string
+  title: string
+  updatedAt: number
+}
+
+function parseAgentFields(value: unknown): AgentFields | null {
   const item = record(value)
   if (!item) return null
   const id = text(item, 'orcaSessionId') || text(item, 'id')
   if (!id) return null
   return {
+    item,
     id,
     agent: text(item, 'agent') || text(item, 'agentType'),
     kind: text(item, 'kind'),
     state: text(item, 'state'),
     title: text(item, 'title') || text(item, 'taskTitle') || text(item, 'conversationName'),
-    workspace: text(item, 'workspace'),
-    repo: text(item, 'repo'),
-    hostId: text(item, 'hostId'),
-    worktreeId: text(item, 'worktreeId'),
     updatedAt: number(item, 'updatedAt')
   }
 }
 
-function parseEmbeddedAgent(value: unknown, worktree: Worktree): AgentSession | null {
-  const item = record(value)
-  if (!item) return null
-  const id = text(item, 'orcaSessionId') || text(item, 'id')
-  if (!id) return null
+function parseAgent(value: unknown): AgentSession | null {
+  const fields = parseAgentFields(value)
+  if (!fields) return null
   return {
-    id,
-    agent: text(item, 'agent') || text(item, 'agentType'),
-    kind: text(item, 'kind'),
-    state: text(item, 'state'),
-    title: text(item, 'title') || text(item, 'taskTitle') || text(item, 'conversationName'),
+    id: fields.id,
+    agent: fields.agent,
+    kind: fields.kind,
+    state: fields.state,
+    title: fields.title,
+    workspace: text(fields.item, 'workspace'),
+    repo: text(fields.item, 'repo'),
+    hostId: text(fields.item, 'hostId'),
+    worktreeId: text(fields.item, 'worktreeId'),
+    updatedAt: fields.updatedAt
+  }
+}
+
+function parseEmbeddedAgent(value: unknown, worktree: Worktree): AgentSession | null {
+  const fields = parseAgentFields(value)
+  if (!fields) return null
+  return {
+    id: fields.id,
+    agent: fields.agent,
+    kind: fields.kind,
+    state: fields.state,
+    title: fields.title,
     workspace: worktree.name,
     repo: worktree.repo,
     hostId: worktree.hostId,
     worktreeId: worktree.id,
-    updatedAt: number(item, 'updatedAt') || worktree.lastActivityAt
+    updatedAt: fields.updatedAt || worktree.lastActivityAt
   }
 }
 
@@ -291,8 +313,7 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
     { key: 'hosts', args: ['host', 'list'], label: '主机', source: 'hosts' },
     { key: 'automations', args: ['automations', 'list'], label: '自动化', source: 'automations' },
     { key: 'plugins', args: ['plugin', 'list'], label: '插件', source: 'plugins' },
-    { key: 'mcp', args: ['mcp', 'list'], label: 'MCP', source: 'mcp' },
-    { key: 'installed', args: ['agent', 'installed'], label: '已安装 Agent', source: 'installed' }
+    { key: 'mcp', args: ['mcp', 'list'], label: 'MCP', source: 'mcp' }
   ]
 
   const results = await Promise.all(
@@ -326,12 +347,13 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
   }
 
   const rawWorktrees = array(record(raw.get('worktrees'))?.worktrees)
-  const worktrees = compact(rawWorktrees.map(parseWorktree))
+  const parsedWorktrees = rawWorktrees.map((value) => ({ value, worktree: parseWorktree(value) }))
+  const worktrees = compact(parsedWorktrees.map((entry) => entry.worktree))
   const embeddedAgents: AgentSession[] = []
-  for (const value of rawWorktrees) {
+  for (const { value, worktree } of parsedWorktrees) {
+    if (!worktree) continue
     const item = record(value)
-    const worktree = parseWorktree(value)
-    if (!item || !worktree) continue
+    if (!item) continue
     for (const rawAgent of array(item.agents)) {
       const agent = parseEmbeddedAgent(rawAgent, worktree)
       if (agent) embeddedAgents.push(agent)
@@ -357,13 +379,6 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
   const hosts = compact(array(record(raw.get('hosts'))?.hosts).map(parseHost))
   const plugins = compact(array(record(raw.get('plugins'))?.plugins).map(parsePlugin))
   const mcp = compact(array(record(raw.get('mcp'))?.servers).map(parseMcp))
-  const installedAgents = compact(
-    array(record(raw.get('installed'))?.agents).map((value) => {
-      const item = record(value)
-      const id = text(item, 'id')
-      return id || null
-    })
-  )
 
   const automationItems = array(record(raw.get('automations'))?.automations)
   const runErrors: string[] = []
@@ -387,7 +402,14 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       })
     )
   )
-  if (!coverage.some((item) => item.id === 'automations' && item.status === 'failed')) {
+  if (coverage.some((item) => item.id === 'automations' && item.status === 'failed')) {
+    coverage.push({
+      id: 'automation-runs',
+      label: '自动化运行记录',
+      status: 'failed',
+      detail: '自动化列表读取失败，未查询运行记录'
+    })
+  } else {
     const details = [...runErrors, ...runIssues]
     coverage.push({
       id: 'automation-runs',
@@ -407,7 +429,6 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
     hosts,
     plugins,
     mcp,
-    installedAgents,
     coverage,
     warnings
   }

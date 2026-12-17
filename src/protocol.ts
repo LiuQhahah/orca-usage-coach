@@ -5,8 +5,28 @@ export type DimensionId = 'workspace' | 'agents' | 'automations' | 'infrastructu
 
 export type Confidence = 'complete' | 'partial' | 'insufficient'
 
+export type DeductionId =
+  | 'main-worktree-agents'
+  | 'no-non-main-worktrees'
+  | 'duplicate-agents'
+  | 'no-active-agents'
+  | 'blocked-agents'
+  | 'waiting-agents'
+  | 'automation-none'
+  | `automation-failure-${string}`
+  | 'repo-setup'
+  | 'repo-archive'
+  | 'remote-hosts'
+  | 'mcp-idle'
+  | 'stale-hygiene'
+  | 'inactive-hygiene'
+  | 'in-progress-hygiene'
+  | 'comments-missing'
+  | 'unread-worktrees'
+  | 'terminal-surplus'
+
 export type Deduction = {
-  id: string
+  id: DeductionId
   label: string
   points: number
 }
@@ -29,7 +49,6 @@ export type SourceId =
   | 'hosts'
   | 'plugins'
   | 'mcp'
-  | 'installed'
 
 export type SourceCoverage = {
   id: SourceId
@@ -170,7 +189,6 @@ export type UsageSnapshot = {
   hosts: HostInfo[]
   plugins: PluginInfo[]
   mcp: McpInfo[]
-  installedAgents: string[]
   coverage: SourceCoverage[]
   warnings: string[]
 }

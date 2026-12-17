@@ -4,6 +4,7 @@ import { REPORT_SCHEMA_VERSION } from './protocol'
 import type {
   Confidence,
   Deduction,
+  DeductionId,
   Dimension,
   DimensionId,
   Metric,
@@ -48,12 +49,16 @@ function isActiveState(state: string): boolean {
   return ['working', 'waiting', 'blocked'].includes(state.toLowerCase())
 }
 
-function workspaceKey(repo: string | null | undefined, name: string): string {
-  return `${repo ?? ''}::${name}`
-}
-
 function isFailed(run: { status: string; error: string }): boolean {
   return run.error.trim() !== '' || /fail|error|timeout/i.test(run.status)
+}
+
+function failedRunsOf(runs: { status: string; error: string }[]): number {
+  return runs.filter((run) => isFailed(run)).length
+}
+
+function automationFailurePenalty(failedCount: number): number {
+  return Math.min(30, 10 + failedCount * 10)
 }
 
 function runError(run: { number: number; status: string; error: string }): string {
@@ -62,7 +67,7 @@ function runError(run: { number: number; status: string; error: string }): strin
 
 function addDeduction(
   target: Deduction[],
-  id: string,
+  id: DeductionId,
   label: string,
   points: number
 ): void {
@@ -81,7 +86,7 @@ function weighted(dimension: DimensionId, points: number): number {
 function pointsFor(
   dimension: DimensionId,
   findings: Deduction[],
-  ids: readonly string[]
+  ids: readonly DeductionId[]
 ): number {
   return weighted(
     dimension,
@@ -109,21 +114,24 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
   const byId = new Map(worktrees.map((worktree) => [worktree.id, worktree]))
   const byName = new Map<string, Worktree[]>()
-  const byRepoName = new Map<string, Worktree>()
+  const byRepoName = new Map<string, Worktree[]>()
   for (const worktree of worktrees) {
-    const list = byName.get(worktree.name) ?? []
-    list.push(worktree)
-    byName.set(worktree.name, list)
-    byRepoName.set(`${worktree.repo}::${worktree.name}`, worktree)
+    const nameList = byName.get(worktree.name) ?? []
+    nameList.push(worktree)
+    byName.set(worktree.name, nameList)
+    const key = `${worktree.repo}::${worktree.name}`
+    const repoList = byRepoName.get(key) ?? []
+    repoList.push(worktree)
+    byRepoName.set(key, repoList)
   }
 
   // A session with a worktreeId is resolved by that stable key. Name fallback is only allowed
-  // when it identifies one workspace; an ambiguous name stays unresolved instead of guessing.
+  // when it identifies one workspace; when a repo is known, the fallback must stay inside it.
   function resolveWorktree(agent: (typeof agents)[number]): Worktree | undefined {
     if (agent.worktreeId) return byId.get(agent.worktreeId)
     if (agent.repo) {
-      const exact = byRepoName.get(`${agent.repo}::${agent.workspace}`)
-      if (exact) return exact
+      const exact = byRepoName.get(`${agent.repo}::${agent.workspace}`) ?? []
+      return exact.length === 1 ? exact[0] : undefined
     }
     const candidates = byName.get(agent.workspace) ?? []
     return candidates.length === 1 ? candidates[0] : undefined
@@ -136,9 +144,6 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     (agent) => resolveWorktree(agent)?.isMain === true
   )
   const mainAgentWorkspaces = unique(activeMainSessions.map((agent) => agent.workspace))
-  const activeAgentWorkspaces = unique(
-    activeAgents.map((agent) => workspaceKey(agent.repo, agent.workspace))
-  )
   const usedAgentTypes = unique(activeAgents.map((agent) => agent.agent).filter(Boolean))
   const sessionsByWorktree = new Map<string, typeof agents>()
   for (const agent of activeAgents) {
@@ -149,16 +154,13 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     sessionsByWorktree.set(worktree.id, list)
   }
 
-  const duplicateGroups = activeAgentWorkspaces
-    .map((key) => {
-      const group = activeAgents.filter((agent) => workspaceKey(agent.repo, agent.workspace) === key)
-      return {
-        key,
-        workspace: group[0]?.workspace ?? key,
-        count: group.length,
-        working: group.filter((agent) => agent.state.toLowerCase() === 'working').length
-      }
-    })
+  const duplicateGroups = [...sessionsByWorktree.entries()]
+    .map(([worktreeId, group]) => ({
+      key: worktreeId,
+      workspace: byId.get(worktreeId)?.name ?? worktreeId,
+      count: group.length,
+      working: group.filter((agent) => agent.state.toLowerCase() === 'working').length
+    }))
     .filter((group) => group.count > 1)
     .sort((left, right) => right.count - left.count)
   const duplicateWorkingGroups = duplicateGroups.filter((group) => group.working > 1)
@@ -197,11 +199,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const terminalOverloaded = terminalSurplus > terminalThreshold
 
   const enabledAutomations = automations.filter((automation) => automation.enabled)
-  const failedRuns = enabledAutomations.flatMap((automation) =>
-    automation.runsAvailable ? automation.runs.filter((run) => isFailed(run)) : []
-  )
   const failingEnabled = enabledAutomations.filter(
-    (automation) => automation.runsAvailable && automation.runs.some((run) => isFailed(run))
+    (automation) => automation.runsAvailable && failedRunsOf(automation.runs) > 0
   )
   const automationRunsKnown =
     sourceOk('automation-runs') && enabledAutomations.every((automation) => automation.runsAvailable)
@@ -292,7 +291,6 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     }
   }
 
-  let automationFailurePoints = 0
   const automationFindings: Deduction[] = []
   if (automationAvailable) {
     if (enabledAutomations.length === 0) {
@@ -302,19 +300,16 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         automations.length > 0 ? '配置了自动化但均未启用' : '尚未配置自动化',
         automations.length > 0 ? 45 : 55
       )
-    } else if (failedRuns.length > 0) {
-      automationFailurePoints = Math.min(
-        60,
-        Math.min(35, failedRuns.length * 15) +
-          (failedRuns.length > 0 ? 15 : 0) +
-          (failedRuns.length >= 2 ? 10 : 0)
-      )
-      addDeduction(
-        automationFindings,
-        'automation-failures',
-        '启用的自动化最近有失败运行',
-        automationFailurePoints
-      )
+    } else {
+      for (const automation of failingEnabled) {
+        const failedCount = failedRunsOf(automation.runs)
+        addDeduction(
+          automationFindings,
+          `automation-failure-${automation.id}`,
+          `自动化「${automation.name}」最近有 ${failedCount} 次失败运行`,
+          automationFailurePenalty(failedCount)
+        )
+      }
     }
   }
 
@@ -401,8 +396,14 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const agentSummary = agentsAvailable
     ? `${activeAgents.length} 个活跃会话（${workingAgents.length} 工作中 / ${waitingAgents.length} 等待 / ${blockedAgents.length} 阻塞），另有 ${historicalAgents.length} 个历史会话；使用 ${usedAgentTypes.length} 种 agent。`
     : '数据缺失，未评分；需要完整的 Agent 会话数据。'
+  const automationFailuresSummary =
+    failingEnabled.length === 0
+      ? '最近没有失败'
+      : `失败自动化：${failingEnabled
+          .map((automation) => `${automation.name} ${failedRunsOf(automation.runs)} 次`)
+          .join('、')}`
   const automationSummary = automationAvailable
-    ? `${enabledAutomations.length} 个启用 / ${automations.length} 个配置；最近运行失败 ${failedRuns.length} 次。`
+    ? `${enabledAutomations.length} 个启用 / ${automations.length} 个配置；${automationFailuresSummary}。`
     : '数据缺失，未评分；需要自动化和运行记录数据。'
   const infrastructureSummary = infrastructureAvailable
     ? `常用仓库 setup 覆盖 ${setupRelevant}/${relevant.length}；远程主机在线 ${connectedRemote.length}/${remoteHosts.length}；MCP 启用工作区 ${mcpEnabledWorkspaces}。`
@@ -502,25 +503,25 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   if (!hasAnyUsage) {
     // No usage evidence: do not call configuration alone a win.
   } else {
-    if (nonMainGit.length >= 2) {
+    if (sourceOk('worktrees') && nonMainGit.length >= 2) {
       wins.push(`已用 ${nonMainGit.length} 个非 main worktree 隔离并行任务`)
     }
-    if (activeAgents.length >= 5 && activeWorktrees.length >= 3) {
-      wins.push(`已形成多 agent 工作流：${activeAgents.length} 个活跃会话覆盖 ${activeAgentWorkspaces.length} 个工作区`)
+    if (agentsAvailable && activeAgents.length >= 5 && activeWorktrees.length >= 3) {
+      wins.push(`已形成多 agent 工作流：${activeAgents.length} 个活跃会话覆盖 ${sessionsByWorktree.size} 个工作区`)
     }
-    if (usedAgentTypes.length >= 2) {
+    if (agentsAvailable && usedAgentTypes.length >= 2) {
       wins.push(`同时在使用 ${usedAgentTypes.join('、')} 等 ${usedAgentTypes.length} 种 agent`)
     }
-    if (enabledAutomations.length >= 1 && failingEnabled.length === 0 && automationRunsKnown) {
+    if (automationAvailable && enabledAutomations.length >= 1 && failingEnabled.length === 0) {
       wins.push(`已启用 ${enabledAutomations.length} 个定时自动化，最近没有失败`)
     }
-    if (externalPlugins.length >= 1) {
+    if (sourceOk('plugins') && externalPlugins.length >= 1) {
       wins.push(`安装了 ${externalPlugins.length} 个扩展插件，正在扩展 Orca 工作流`)
     }
-    if (mcp.length >= 1 && !mcpIdle) {
+    if (sourceOk('mcp') && mcp.length >= 1 && !mcpIdle) {
       wins.push(`已接入 ${mcp.length} 个 MCP 服务`)
     }
-    if (folderWorkspaces.length >= 3) {
+    if (sourceOk('worktrees') && folderWorkspaces.length >= 3) {
       wins.push(`用 ${folderWorkspaces.length} 个 folder workspace 管理非 Git 工作流`)
     }
   }
@@ -536,8 +537,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       const missing = needle !== '' && automation.runs.some((run) =>
         run.output.toLowerCase().includes(needle)
       )
-      const share = failed.length / Math.max(1, failedRuns.length)
-      const points = round1(weighted('automations', automationFailurePoints) * share)
+      const points = weighted('automations', automationFailurePenalty(failed.length))
       recommendations.push({
         id: `automation-failing-${automation.id}`,
         severity: failed.length >= 2 ? 'critical' : 'high',
@@ -569,6 +569,17 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   }
 
   if (agentsAvailable) {
+    if (activeAgents.length === 0) {
+      recommendations.push({
+        id: 'agent-no-active',
+        severity: 'medium',
+        dimension: 'agents',
+        title: '启动一个活跃的 agent 会话',
+        detail: `当前只有 ${historicalAgents.length} 个历史会话，没有正在进行的 agent 会话。`,
+        action: '在目标 worktree 里启动一个 agent 并给它明确任务；完成后再结束会话，避免只剩历史记录。',
+        points: pointsFor('agents', agentFindings, ['no-active-agents'])
+      })
+    }
     if (blockedAgents.length > 0) {
       recommendations.push({
         id: 'agent-blocked',
@@ -599,10 +610,21 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         id: 'duplicate-agents',
         severity: duplicateWorkingGroups.length > 0 ? 'high' : 'medium',
         dimension: 'workspace',
-        title: '同一工作区内有并行 agent 会话',
-        detail: `${duplicateGroups.map((group) => `${group.workspace}×${group.count}`).join('、')} 共享同一个文件系统；同时写入时改动可能互相覆盖。`,
-        action: '把任务拆到独立 worktree，或只保留一个写者，其余会话改为只读审查。',
+        title: '同一工作区内有多个活跃 agent 会话',
+        detail: `${duplicateGroups.map((group) => `${group.workspace}×${group.count}`).join('、')} 共享同一个文件系统；多个活跃会话若同时编辑同一批文件，改动可能互相覆盖，当前只能确认会话状态，不能确认是否正在写入。`,
+        action: '先确认这些会话是否都在修改文件；需要并行写入时把任务拆到独立 worktree，或用只读审查、不同文件范围来分工。',
         points: pointsFor('workspace', workspaceFindings, ['duplicate-agents'])
+      })
+    }
+    if (nonMainGit.length === 0 && activeAgents.length > 0) {
+      recommendations.push({
+        id: 'no-non-main-worktrees',
+        severity: 'medium',
+        dimension: 'workspace',
+        title: '为隔离任务创建非 main worktree',
+        detail: `当前没有非 main 的 Git worktree，${activeAgents.length} 个活跃会话没有可隔离的 Git 工作区。`,
+        action: '在 Orca 侧边栏为仓库创建子 worktree，或执行 orca worktree create --repo <repo> --name <name>，再把会话移过去。',
+        points: pointsFor('workspace', workspaceFindings, ['no-non-main-worktrees'])
       })
     }
     if (activeMainSessions.length > 0) {
@@ -610,8 +632,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         id: 'main-worktree-agents',
         severity: 'high',
         dimension: 'workspace',
-        title: '不要让 agent 直接改 main worktree',
-        detail: `${mainAgentWorkspaces.join('、')} 的 ${activeMainSessions.length} 个活跃会话运行在 main worktree 上，未提交改动容易混入主分支。`,
+        title: '活跃 agent 会话运行在 main worktree',
+        detail: `${mainAgentWorkspaces.join('、')} 的 ${activeMainSessions.length} 个活跃会话运行在 main worktree 上；如果这些会话会写文件，未提交改动容易混入主分支。`,
         action: '在 Orca 侧边栏为仓库新建子 worktree，或执行 orca worktree create --repo <repo> --name <name> 后把会话移过去。',
         points: pointsFor('workspace', workspaceFindings, ['main-worktree-agents'])
       })
@@ -641,6 +663,17 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         points: pointsFor('hygiene', hygieneFindings, ['inactive-hygiene'])
       })
     }
+    if (unread.length > 3) {
+      recommendations.push({
+        id: 'workspace-unread',
+        severity: 'low',
+        dimension: 'hygiene',
+        title: '清理未读工作区',
+        detail: `有 ${unread.length} 个工作区仍标记为未读。`,
+        action: '处理完后用 orca worktree set --worktree <selector> --read 标记已读，或在侧边栏直接清除未读。',
+        points: pointsFor('hygiene', hygieneFindings, ['unread-worktrees'])
+      })
+    }
     if (stale.length > 0) {
       recommendations.push({
         id: 'stale-workspaces',
@@ -651,7 +684,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
           .slice(0, 3)
           .map((worktree) => worktree.name)
           .join('、')}）。`,
-        action: '确认是否还需要，不需要就按 Orca 清理规则归档/移除，降低侧边栏噪音。',
+        action: '先运行 orca workspace cleanup preview --json 确认 Orca 的清理规则会保留哪些工作区；确认不再需要的再按预览结果处理或归档，不要只看 inactive/时间直接删除。',
         points: pointsFor('hygiene', hygieneFindings, ['stale-hygiene'])
       })
     }
@@ -733,9 +766,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     },
     {
       label: '自动化',
-      value: `${automations.length} 个（启用 ${enabledAutomations.length}，失败 ${
-        automationAvailable ? failedRuns.length : '未知'
-      }）`
+      value: `${automations.length} 个（启用 ${enabledAutomations.length}）`
     },
     {
       label: '仓库',
