@@ -8,7 +8,25 @@ import type { UsageReport, UsageSnapshot } from './protocol'
 
 export const REPORT_KEY = 'usage-report'
 
-const DIMENSION_IDS = new Set(['workspace', 'agents', 'automations', 'infrastructure', 'hygiene'])
+const DIMENSION_IDS = new Set([
+  'workspace',
+  'agents',
+  'workflows',
+  'automations',
+  'infrastructure',
+  'hygiene'
+])
+const WORKFLOW_IDS = new Set([
+  'serial',
+  'parallel-worktrees',
+  'skill-pipeline',
+  'verification-loop',
+  'scheduled-automation',
+  'bot-roles',
+  'builtin-orchestration',
+  'handoff'
+])
+const WORKFLOW_STATUSES = new Set(['detected', 'not-detected', 'unknown'])
 const SEVERITIES = new Set(['critical', 'high', 'medium', 'low'])
 const CONFIDENCES = new Set(['complete', 'partial', 'insufficient'])
 const COVERAGE_STATUSES = new Set(['ok', 'partial', 'failed'])
@@ -59,7 +77,7 @@ function isRecommendation(value: unknown): boolean {
     typeof value.title === 'string' &&
     typeof value.detail === 'string' &&
     typeof value.action === 'string' &&
-    isNumber(value.points)
+    (value.points === null || isNumber(value.points))
   )
 }
 
@@ -82,6 +100,20 @@ function isCoverage(value: unknown): boolean {
   )
 }
 
+function isWorkflowPattern(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    WORKFLOW_IDS.has(value.id) &&
+    typeof value.label === 'string' &&
+    typeof value.status === 'string' &&
+    WORKFLOW_STATUSES.has(value.status) &&
+    isNumber(value.count) &&
+    typeof value.summary === 'string' &&
+    isStringArray(value.evidence)
+  )
+}
+
 function isReport(value: unknown): value is UsageReport {
   if (!isRecord(value)) return false
   return (
@@ -95,6 +127,8 @@ function isReport(value: unknown): value is UsageReport {
     typeof value.headline === 'string' &&
     Array.isArray(value.dimensions) &&
     value.dimensions.every(isDimension) &&
+    Array.isArray(value.workflows) &&
+    value.workflows.every(isWorkflowPattern) &&
     Array.isArray(value.recommendations) &&
     value.recommendations.every(isRecommendation) &&
     isStringArray(value.wins) &&
