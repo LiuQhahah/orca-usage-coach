@@ -50,11 +50,14 @@ export function parseIssueStatus(content: string): IssueBucket {
       content
     )
   const value = (match?.[1] ?? '').trim().toLowerCase()
-  if (value === '') return 'other'
-  if (value.startsWith('done') || value.startsWith('completed')) return 'done'
-  if (value.includes('ready-for-agent')) return 'ready-for-agent'
-  if (value.includes('ready-for-human')) return 'ready-for-human'
-  if (value.includes('needs-triage') || value.includes('needs-info')) return 'needs-triage'
+  // Only the leading status token is current state. Notes such as
+  // "ready-for-human (formerly ready-for-agent)" must not create an agent queue.
+  const status = value.match(/^[a-z][a-z-]*/)?.[0] ?? ''
+  if (status === '') return 'other'
+  if (status === 'done' || status === 'completed') return 'done'
+  if (status === 'ready-for-agent') return 'ready-for-agent'
+  if (status === 'ready-for-human') return 'ready-for-human'
+  if (status === 'needs-triage' || status === 'needs-info') return 'needs-triage'
   return 'other'
 }
 
@@ -86,8 +89,9 @@ function featureEntries(
   repo: string,
   workspace: string,
   scratchDir: string
-): ScratchFeature[] {
+): { features: ScratchFeature[]; unreadable: number } {
   const features: ScratchFeature[] = []
+  let unreadable = 0
   for (const name of fs.list(scratchDir)) {
     const featureDir = joinPath(scratchDir, name)
     if (!fs.isDirectory(featureDir)) continue
@@ -115,7 +119,7 @@ function featureEntries(
         try {
           content = fs.read(joinPath(issuesDir, file))
         } catch {
-          feature.other += 1
+          unreadable += 1
           continue
         }
         const bucket = parseIssueStatus(content)
@@ -128,7 +132,7 @@ function featureEntries(
     }
     features.push(feature)
   }
-  return features
+  return { features, unreadable }
 }
 
 function reviewArtifact(
@@ -173,11 +177,14 @@ export function scanWorkflowArtifacts(
     scannedWorkspaces += 1
     const repo = worktree.repo || worktree.name
     const workspace = worktree.name || worktree.repo
+    const repoIdentity = worktree.repoId || repo
     try {
       const scratchDir = joinPath(worktree.path, '.scratch')
       if (fs.isDirectory(scratchDir)) {
-        for (const feature of featureEntries(fs, repo, workspace, scratchDir)) {
-          const key = `${repo}\u0000${feature.feature}`
+        const result = featureEntries(fs, repo, workspace, scratchDir)
+        unreadable += result.unreadable
+        for (const feature of result.features) {
+          const key = `${repoIdentity}\u0000${feature.feature}`
           const existing = featuresByKey.get(key)
           if (existing) mergeFeature(existing, feature)
           else featuresByKey.set(key, feature)

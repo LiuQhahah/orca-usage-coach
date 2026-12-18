@@ -1350,6 +1350,7 @@ test('collector parses bots, orchestration tasks/gates and artifact scan coverag
   const snapshot = await collectSnapshot(
     async (args) => {
       const key = args.join(' ')
+      if (key === 'worktree ps --limit 10000') return { worktrees: [] }
       if (key === 'bot list') {
         return {
           bots: [
@@ -1406,6 +1407,7 @@ test('collector marks incomplete orchestration details and failed artifact scans
   const snapshot = await collectSnapshot(
     async (args) => {
       const key = args.join(' ')
+      if (key === 'worktree ps --limit 10000') return { worktrees: [] }
       if (key === 'orchestration run-list --limit 100') {
         return { runs: [{ id: 'r1', objective: 'Ship release', legacy: false }] }
       }
@@ -1422,5 +1424,257 @@ test('collector marks incomplete orchestration details and failed artifact scans
   assert.equal(snapshot.coverage.find((item) => item.id === 'orchestration')?.status, 'partial')
   assert.equal(snapshot.coverage.find((item) => item.id === 'artifacts')?.status, 'failed')
   assert.ok(snapshot.warnings.some((warning) => warning.includes('编排任务/决策门')))
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('artifact scan failed')))
   assert.ok(snapshot.warnings.some((warning) => warning.includes('工作流产物读取失败')))
+})
+
+test('issue status uses only the current leading status token', () => {
+  assert.equal(parseIssueStatus('Status: not-ready-for-agent'), 'other')
+  assert.equal(
+    parseIssueStatus('Status: ready-for-human (formerly ready-for-agent)'),
+    'ready-for-human'
+  )
+  assert.equal(
+    parseIssueStatus('Status: needs-triage (was ready-for-agent)'),
+    'needs-triage'
+  )
+})
+
+test('unreadable tickets are missing data rather than ordinary other tickets', () => {
+  const files: Record<string, string> = {
+    '/ws/a/.scratch/feature-a/spec.md': '# spec',
+    '/ws/a/.scratch/feature-a/issues/01.md': 'Status: ready-for-agent',
+    '/ws/a/.scratch/feature-a/issues/02.md': 'Status: ready-for-agent'
+  }
+  const dirs = new Set<string>(['/ws/a', '/ws/a/.scratch', '/ws/a/.scratch/feature-a', '/ws/a/.scratch/feature-a/issues'])
+  const entries = new Map<string, string[]>([
+    ['/ws/a', ['.scratch']],
+    ['/ws/a/.scratch', ['feature-a']],
+    ['/ws/a/.scratch/feature-a', ['spec.md', 'issues']],
+    ['/ws/a/.scratch/feature-a/issues', ['01.md', '02.md']]
+  ])
+  const fs: ArtifactFs = {
+    isDirectory: (path) => dirs.has(path),
+    list: (path) => entries.get(path) ?? [],
+    read: (path) => {
+      if (path.endsWith('02.md')) throw new Error('EACCES')
+      const content = files[path]
+      if (content === undefined) throw new Error(`missing ${path}`)
+      return content
+    }
+  }
+  const base = sampleSnapshot().worktrees[0]
+  const artifacts = scanWorkflowArtifacts(
+    [{ ...base, id: 'w-a', path: '/ws/a', repo: 'misc', repoId: 'repo-misc', name: 'a', hostId: 'local' }],
+    fs
+  )
+  assert.equal(artifacts.unreadable, 1)
+  assert.equal(artifacts.features[0]?.other, 0)
+  assert.equal(artifacts.features[0]?.readyForAgent, 1)
+
+  const snapshot = sampleSnapshot()
+  snapshot.artifacts = artifacts
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'artifacts' ? { ...item, status: 'partial', detail: '1 个路径读取失败' } : item
+  )
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.dimensions.find((item) => item.id === 'workflows')?.score, null)
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'partial')
+  assert.ok(
+    (report.metrics.find((metric) => metric.label === '技能票据')?.value ?? '').includes('部分数据')
+  )
+})
+
+test('artifact merging uses repo identity rather than display name', () => {
+  const dirs = new Set<string>([
+    '/ws/a',
+    '/ws/a/.scratch',
+    '/ws/a/.scratch/shared',
+    '/ws/b',
+    '/ws/b/.scratch',
+    '/ws/b/.scratch/shared'
+  ])
+  const entries = new Map<string, string[]>([
+    ['/ws/a', ['.scratch']],
+    ['/ws/a/.scratch', ['shared']],
+    ['/ws/a/.scratch/shared', ['spec.md']],
+    ['/ws/b', ['.scratch']],
+    ['/ws/b/.scratch', ['shared']],
+    ['/ws/b/.scratch/shared', ['spec.md']]
+  ])
+  const fs: ArtifactFs = {
+    isDirectory: (path) => dirs.has(path),
+    list: (path) => entries.get(path) ?? [],
+    read: (path) => {
+      if (path.endsWith('spec.md')) return '# spec'
+      throw new Error(`missing ${path}`)
+    }
+  }
+  const base = sampleSnapshot().worktrees[0]
+  const artifacts = scanWorkflowArtifacts(
+    [
+      { ...base, id: 'w-a', path: '/ws/a', repo: 'shared', repoId: 'fork-a', name: 'a', hostId: 'local' },
+      { ...base, id: 'w-b', path: '/ws/b', repo: 'shared', repoId: 'fork-b', name: 'b', hostId: 'local' }
+    ],
+    fs
+  )
+  assert.equal(artifacts.features.length, 2)
+})
+
+test('unmatched repo ids do not credit setup or archive hooks', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.worktrees = [snapshot.worktrees[1], snapshot.worktrees[2]].map((worktree, index) => ({
+    ...worktree,
+    id: `id-${index + 1}`,
+    repoId: `id-${index + 1}`,
+    repo: `repo-${index + 1}`,
+    name: `w-${index + 1}`,
+    path: `/tmp/w-${index + 1}`,
+    isMain: false
+  }))
+  snapshot.agents = []
+  snapshot.repos = [
+    {
+      id: 'id-1',
+      name: 'repo-1',
+      path: '/tmp/repo-1',
+      kind: 'git',
+      setup: '',
+      archive: '',
+      visibility: 'hide'
+    },
+    {
+      id: 'id-3',
+      name: 'repo-3',
+      path: '/tmp/repo-3',
+      kind: 'git',
+      setup: '',
+      archive: '',
+      visibility: 'hide'
+    }
+  ]
+  const report = analyzeUsage(snapshot)
+  const infrastructure = report.dimensions.find((item) => item.id === 'infrastructure')
+  const findingIds = infrastructure?.findings.map((finding) => finding.id) ?? []
+  assert.ok((infrastructure?.summary ?? '').includes('setup 覆盖 0/2'))
+  assert.ok(findingIds.includes('repo-setup'))
+  assert.ok(findingIds.includes('repo-archive'))
+})
+
+test('cancelled orchestration tasks are not counted as blocked', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.orchestration.runs[0].tasks = [
+    { id: 't-cancelled', title: 'Withdrawn', status: 'failed', result: 'cancelled' }
+  ]
+  snapshot.orchestration.runs[0].gates = []
+  const report = analyzeUsage(snapshot)
+  const workflows = report.dimensions.find((item) => item.id === 'workflows')
+  assert.equal(
+    workflows?.findings.some((finding) => finding.id === 'workflow-gates-pending'),
+    false
+  )
+  assert.equal(
+    report.recommendations.some((item) => item.id === 'workflow-gates-pending'),
+    false
+  )
+})
+
+test('malformed orchestration rows mark coverage partial and hide the profile', async () => {
+  const snapshot = await collectSnapshot(
+    async (args) => {
+      const key = args.join(' ')
+      if (key === 'worktree ps --limit 10000') {
+        return {
+          worktrees: [
+            { worktreeId: 'w1', repo: 'demo', hostId: 'local', displayName: 'feature' }
+          ]
+        }
+      }
+      if (key === 'orchestration run-list --limit 100') {
+        return { runs: [{ id: 'r1', objective: 'Ship release', legacy: false }] }
+      }
+      if (key === 'orchestration task-list --run r1') {
+        return {
+          tasks: [
+            { title: 'missing id', status: 'blocked' },
+            { id: 't1', title: 'stalled', status: 'blocked' }
+          ]
+        }
+      }
+      if (key === 'orchestration gate-list --run r1') {
+        return { gates: [{ question: 'continue?', status: 'pending' }] }
+      }
+      const empty = emptyProfileSource(key)
+      if (empty !== undefined) return empty
+      return {}
+    },
+    () => ({ features: [], reviews: [], scannedWorkspaces: 0, unreadable: 0 })
+  )
+  assert.equal(snapshot.coverage.find((item) => item.id === 'orchestration')?.status, 'partial')
+  assert.equal(snapshot.orchestration.runs[0].tasks.length, 1)
+  assert.equal(snapshot.orchestration.runs[0].gates.length, 0)
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('无法解析')))
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.workflows.find((workflow) => workflow.id === 'builtin-orchestration')?.status,
+    'unknown'
+  )
+  assert.equal(report.confidence, 'partial')
+})
+
+test('failed worktree discovery makes artifacts unavailable', async () => {
+  let scans = 0
+  const snapshot = await collectSnapshot(
+    async (args) => {
+      const key = args.join(' ')
+      if (key === 'worktree ps --limit 10000') throw new Error('worktree unavailable')
+      const empty = emptyProfileSource(key)
+      if (empty !== undefined) return empty
+      return {}
+    },
+    () => {
+      scans += 1
+      return { features: [], reviews: [], scannedWorkspaces: 0, unreadable: 0 }
+    }
+  )
+  assert.equal(scans, 0)
+  assert.equal(snapshot.coverage.find((item) => item.id === 'worktrees')?.status, 'failed')
+  assert.equal(snapshot.coverage.find((item) => item.id === 'artifacts')?.status, 'failed')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('未扫描工作流产物')))
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.workflows.find((workflow) => workflow.id === 'skill-pipeline')?.status,
+    'unknown'
+  )
+  assert.equal(report.metrics.find((metric) => metric.label === '技能票据')?.value, '数据不可用')
+})
+
+test('analyzer does not trust artifacts when worktree coverage failed', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'worktrees' ? { ...item, status: 'failed', detail: 'worktree unavailable' } : item
+  )
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.workflows.find((workflow) => workflow.id === 'skill-pipeline')?.status,
+    'unknown'
+  )
+})
+
+test('partial bot coverage cannot invent a verification loop or win', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.artifacts.reviews = []
+  snapshot.bots = snapshot.bots.filter((bot) => bot.id === 'bot-review')
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'bots' ? { ...item, status: 'partial', detail: 'bot list truncated' } : item
+  )
+  const report = analyzeUsage(snapshot)
+  const loop = report.workflows.find((workflow) => workflow.id === 'verification-loop')
+  assert.equal(loop?.status, 'unknown')
+  assert.equal(loop?.count, 0)
+  assert.equal(
+    report.wins.some((win) => win.includes('独立评审闭环')),
+    false
+  )
 })

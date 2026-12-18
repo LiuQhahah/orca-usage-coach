@@ -339,8 +339,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (!repo.name) return undefined
     return repos.find((item) => item.name === repo.name || item.path.endsWith(`/${repo.name}`))
   }
-  const setupRelevant = relevant.filter((repo) => matchRepo(repo)?.setup.trim() !== '').length
-  const archiveRelevant = relevant.filter((repo) => matchRepo(repo)?.archive.trim() !== '').length
+  const hasHook = (repo: RelevantRepo, hook: 'setup' | 'archive'): boolean => {
+    const matched = matchRepo(repo)
+    return matched !== undefined && matched[hook].trim() !== ''
+  }
+  const setupRelevant = relevant.filter((repo) => hasHook(repo, 'setup')).length
+  const archiveRelevant = relevant.filter((repo) => hasHook(repo, 'archive')).length
 
   const mcpEnabledWorkspaces = mcp.reduce(
     (sum, server) => sum + server.enabledWorkspaceCount,
@@ -379,7 +383,11 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   )
   const stalledTasks = realRuns.flatMap((run) =>
     run.tasks
-      .filter((task) => STALLED_TASK_PATTERN.test(task.status))
+      .filter(
+        (task) =>
+          task.result.trim().toLowerCase() !== 'cancelled' &&
+          STALLED_TASK_PATTERN.test(task.status)
+      )
       .map((task) => ({ run, task }))
   )
   const gitWorktreeCounts = new Map<string, { name: string; count: number }>()
@@ -428,9 +436,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   // using more patterns is not inherently better, so only stalled queues/gates are penalized.
   const workflowsSourceOk = sourceOk('worktrees') && sourceOk('agents')
   const artifactsSourceOk = sourceOk('artifacts')
+  const artifactsTrusted = artifactsSourceOk && sourceOk('worktrees')
   const botsSourceOk = sourceOk('bots')
   const orchestrationSourceOk = sourceOk('orchestration')
   const mailSourceOk = sourceOk('orchestration-mail')
+  const trustedReviews = artifactsTrusted ? reviews : []
+  const trustedReviewBots = botsSourceOk ? reviewBots : []
   const workflowPatterns: WorkflowPattern[] = []
 
   if (!workflowsSourceOk) {
@@ -493,13 +504,13 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     })
   }
 
-  if (!artifactsSourceOk) {
+  if (!artifactsTrusted) {
     workflowPatterns.push({
       id: 'skill-pipeline',
       label: '技能阶段流水线',
       status: 'unknown',
       count: 0,
-      summary: '工作流产物数据不可用，无法判断。',
+      summary: '工作区或工作流产物数据不完整，无法判断。',
       evidence: []
     })
   } else if (features.length > 0) {
@@ -544,27 +555,28 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     })
   }
 
-  if (!artifactsSourceOk && !botsSourceOk) {
+  const verificationEvidence = trustedReviews.length + trustedReviewBots.length
+  if (verificationEvidence === 0 && (!artifactsTrusted || !botsSourceOk)) {
     workflowPatterns.push({
       id: 'verification-loop',
       label: '独立验证闭环',
       status: 'unknown',
       count: 0,
-      summary: '评审产物和 Bot 数据都不可用，无法判断。',
+      summary: '评审产物或 Bot 数据不完整，无法判断。',
       evidence: []
     })
-  } else if (reviews.length > 0 || reviewBots.length > 0) {
+  } else if (verificationEvidence > 0) {
     const parts: string[] = []
-    if (artifactsSourceOk) {
-      const finalReports = reviews.filter((review) => review.finalReport).length
+    if (artifactsTrusted) {
+      const finalReports = trustedReviews.filter((review) => review.finalReport).length
       parts.push(
-        `${reviews.length} 个 .pstack-review 评审产物${finalReports > 0 ? `（${finalReports} 个含 final-report）` : ''}`
+        `${trustedReviews.length} 个 .pstack-review 评审产物${finalReports > 0 ? `（${finalReports} 个含 final-report）` : ''}`
       )
     }
-    if (botsSourceOk) parts.push(`${reviewBots.length} 个评审/安全类 Bot`)
+    if (botsSourceOk) parts.push(`${trustedReviewBots.length} 个评审/安全类 Bot`)
     const evidence: string[] = []
-    if (artifactsSourceOk) {
-      for (const review of reviews.slice(0, 3)) {
+    if (artifactsTrusted) {
+      for (const review of trustedReviews.slice(0, 3)) {
         const location =
           review.repo && review.repo !== review.workspace
             ? `${review.repo}/${review.workspace}`
@@ -575,13 +587,13 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       }
     }
     if (botsSourceOk) {
-      for (const bot of reviewBots.slice(0, 3)) evidence.push(`Bot：${bot.name}`)
+      for (const bot of trustedReviewBots.slice(0, 3)) evidence.push(`Bot：${bot.name}`)
     }
     workflowPatterns.push({
       id: 'verification-loop',
       label: '独立验证闭环',
       status: 'detected',
-      count: (artifactsSourceOk ? reviews.length : 0) + (botsSourceOk ? reviewBots.length : 0),
+      count: verificationEvidence,
       summary: `${parts.join('；')}。`,
       evidence
     })
@@ -1057,9 +1069,9 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (workflowAvailable && features.length > 0) {
       wins.push(`用 ${features.length} 个 .scratch 技能流水线管理 ${featureIssues} 个票据`)
     }
-    if (workflowAvailable && (reviews.length > 0 || reviewBots.length > 0)) {
+    if (workflowAvailable && trustedReviews.length + trustedReviewBots.length > 0) {
       wins.push(
-        `已形成独立评审闭环：${reviews.length} 个 .pstack-review 产物、${reviewBots.length} 个评审类 Bot`
+        `已形成独立评审闭环：${trustedReviews.length} 个 .pstack-review 产物、${trustedReviewBots.length} 个评审类 Bot`
       )
     }
     if (botsSourceOk && bots.length > 0) {
