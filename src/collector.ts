@@ -322,7 +322,8 @@ function parseOrchestrationTask(value: unknown): OrchestrationTask | null {
   return {
     id,
     title: text(item, 'title') || text(item, 'taskTitle') || id,
-    status: text(item, 'status')
+    status: text(item, 'status'),
+    result: text(item, 'result')
   }
 }
 
@@ -608,7 +609,14 @@ export async function collectSnapshot(
       } else {
         const payload = payloadArray(tasksResult.value, 'tasks')
         if (!payload.ok) orchestrationDetailErrors.push(`${run.id} 任务：${payload.detail}`)
-        else tasks.push(...compact(payload.items.map(parseOrchestrationTask)))
+        else {
+          const parsedTasks = compact(payload.items.map(parseOrchestrationTask))
+          const droppedTasks = payload.items.length - parsedTasks.length
+          if (droppedTasks > 0) {
+            orchestrationDetailErrors.push(`${run.id} 任务：${droppedDetail(droppedTasks)}`)
+          }
+          tasks.push(...parsedTasks)
+        }
       }
       const gates: DecisionGate[] = []
       if (gatesResult.error) {
@@ -616,7 +624,14 @@ export async function collectSnapshot(
       } else {
         const payload = payloadArray(gatesResult.value, 'gates')
         if (!payload.ok) orchestrationDetailErrors.push(`${run.id} 决策门：${payload.detail}`)
-        else gates.push(...compact(payload.items.map(parseDecisionGate)))
+        else {
+          const parsedGates = compact(payload.items.map(parseDecisionGate))
+          const droppedGates = payload.items.length - parsedGates.length
+          if (droppedGates > 0) {
+            orchestrationDetailErrors.push(`${run.id} 决策门：${droppedDetail(droppedGates)}`)
+          }
+          gates.push(...parsedGates)
+        }
       }
       return { ...run, tasks, gates }
     })
@@ -724,24 +739,40 @@ export async function collectSnapshot(
     scannedWorkspaces: 0,
     unreadable: 0
   }
-  try {
-    artifacts = await scanArtifacts(worktrees)
-    const detail =
-      artifacts.unreadable > 0
-        ? `${artifacts.unreadable} 个路径读取失败（扫描 ${artifacts.scannedWorkspaces} 个工作区）`
-        : `扫描 ${artifacts.scannedWorkspaces} 个工作区`
-    const status = artifacts.unreadable > 0 ? 'partial' : 'ok'
-    coverage.push({ id: 'artifacts', label: '工作流产物', status, detail })
-    if (status === 'partial') warnings.push(`工作流产物覆盖不完整：${detail}`)
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    warnings.push(`工作流产物读取失败：${message}`)
+  const worktreeCoverage = coverage.find((item) => item.id === 'worktrees')
+  if (worktreeCoverage?.status === 'failed') {
+    // Artifact detection needs worktree roots. Scanning an empty list would look like a
+    // definitive absence of .scratch/.pstack-review pipelines.
+    const detail = `工作区列表不可用，未扫描工作流产物${worktreeCoverage.detail ? `：${worktreeCoverage.detail}` : ''}`
+    warnings.push(`工作流产物读取失败：${detail}`)
     coverage.push({
       id: 'artifacts',
       label: '工作流产物',
       status: 'failed',
-      detail: message
+      detail
     })
+  } else {
+    try {
+      artifacts = await scanArtifacts(worktrees)
+      const incompleteRoots = worktreeCoverage?.status !== 'ok'
+      const scanDetail =
+        artifacts.unreadable > 0
+          ? `${artifacts.unreadable} 个路径读取失败（扫描 ${artifacts.scannedWorkspaces} 个工作区）`
+          : `扫描 ${artifacts.scannedWorkspaces} 个工作区`
+      const detail = incompleteRoots ? `${scanDetail}；工作区列表不完整` : scanDetail
+      const status = artifacts.unreadable > 0 || incompleteRoots ? 'partial' : 'ok'
+      coverage.push({ id: 'artifacts', label: '工作流产物', status, detail })
+      if (status === 'partial') warnings.push(`工作流产物覆盖不完整：${detail}`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      warnings.push(`工作流产物读取失败：${message}`)
+      coverage.push({
+        id: 'artifacts',
+        label: '工作流产物',
+        status: 'failed',
+        detail: message
+      })
+    }
   }
 
   return {

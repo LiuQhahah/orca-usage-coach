@@ -250,8 +250,8 @@ export function sampleSnapshot(): UsageSnapshot {
           objective: 'Ship release',
           legacy: false,
           tasks: [
-            { id: 't-1', title: 'Build', status: 'done' },
-            { id: 't-2', title: 'Verify', status: 'blocked' }
+            { id: 't-1', title: 'Build', status: 'done', result: '' },
+            { id: 't-2', title: 'Verify', status: 'blocked', result: '' }
           ],
           gates: [{ id: 'g-1', question: 'Approve deploy?', status: 'pending' }]
         }

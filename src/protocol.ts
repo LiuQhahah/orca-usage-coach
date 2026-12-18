@@ -233,6 +233,7 @@ export type OrchestrationTask = {
   id: string
   title: string
   status: string
+  result: string
 }
 
 export type DecisionGate = {
