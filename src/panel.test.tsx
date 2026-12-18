@@ -15,6 +15,9 @@ test('shows the score, dimensions and recommendations', async () => {
 
   assert.ok(view.find({ text: new RegExp(`${report.score} / 100`) }), 'score shown')
   assert.ok(view.find({ label: /工作区隔离/ }), 'dimension card shown')
+  assert.ok(view.find({ label: /工作流编排/ }), 'workflow dimension card shown')
+  assert.ok(view.find({ text: '工作流画像' }), 'workflow profile shown')
+  assert.ok(view.find({ text: /串行 Pipeline/ }), 'workflow pattern shown')
   assert.ok(view.find({ text: '改进建议' }), 'recommendations heading shown')
   assert.ok(view.find({ label: '值得表扬' }), 'wins card shown')
 

@@ -4,17 +4,27 @@ import type {
   AgentSession,
   Automation,
   AutomationRun,
+  BotInfo,
+  DecisionGate,
   HostInfo,
   McpInfo,
+  OrchestrationMessage,
+  OrchestrationRun,
+  OrchestrationTask,
   PluginInfo,
   RepoInfo,
   SourceCoverage,
   SourceId,
   UsageSnapshot,
+  WorkflowArtifacts,
   Worktree
 } from './protocol'
+import { scanWorkflowArtifacts } from './workflow-artifacts'
 
 export type Runner = (args: readonly string[]) => Promise<unknown>
+export type ArtifactScanner = (
+  worktrees: Worktree[]
+) => WorkflowArtifacts | Promise<WorkflowArtifacts>
 
 const AUTOMATION_RUN_PAGE_SIZE = 100
 const MAX_AUTOMATION_RUN_PAGES = 50
@@ -98,6 +108,7 @@ function parseWorktree(value: unknown): Worktree | null {
   if (!id) return null
   return {
     id,
+    repoId: text(item, 'repoId'),
     repo: text(item, 'repo'),
     hostId: text(item, 'hostId'),
     name: text(item, 'displayName') || text(item, 'branch') || id,
@@ -225,6 +236,7 @@ function parseRepo(value: unknown): RepoInfo | null {
   const hooks = record(item.hookSettings)
   const scripts = record(hooks?.scripts)
   return {
+    id: text(item, 'id'),
     name: text(item, 'displayName') || text(item, 'path'),
     path: text(item, 'path'),
     kind: text(item, 'kind'),
@@ -269,6 +281,78 @@ function parseMcp(value: unknown): McpInfo | null {
   }
 }
 
+function parseBot(value: unknown): BotInfo | null {
+  const item = record(value)
+  if (!item) return null
+  const id = text(item, 'id')
+  if (!id) return null
+  return {
+    id,
+    name: text(item, 'name') || id,
+    agent: text(item, 'agent'),
+    paused: boolean(item, 'paused'),
+    specialty: text(item, 'specialty'),
+    chatCount: number(record(item.chats), 'count')
+  }
+}
+
+type OrchestrationRunMeta = {
+  id: string
+  objective: string
+  legacy: boolean
+}
+
+function parseOrchestrationRunMeta(value: unknown): OrchestrationRunMeta | null {
+  const item = record(value)
+  if (!item) return null
+  const id = text(item, 'id')
+  if (!id) return null
+  return {
+    id,
+    objective: text(item, 'objective') || id,
+    legacy: boolean(item, 'legacy')
+  }
+}
+
+function parseOrchestrationTask(value: unknown): OrchestrationTask | null {
+  const item = record(value)
+  if (!item) return null
+  const id = text(item, 'id')
+  if (!id) return null
+  return {
+    id,
+    title: text(item, 'title') || text(item, 'taskTitle') || id,
+    status: text(item, 'status'),
+    result: text(item, 'result')
+  }
+}
+
+function parseDecisionGate(value: unknown): DecisionGate | null {
+  const item = record(value)
+  if (!item) return null
+  const id = text(item, 'id')
+  if (!id) return null
+  return {
+    id,
+    question: text(item, 'question') || text(item, 'title') || id,
+    status: text(item, 'status')
+  }
+}
+
+function parseOrchestrationMessage(value: unknown): OrchestrationMessage | null {
+  const item = record(value)
+  if (!item) return null
+  const id = text(item, 'id')
+  if (!id) return null
+  return {
+    id,
+    type: text(item, 'type') || 'status',
+    from: text(item, 'from') || text(item, 'from_handle'),
+    to: text(item, 'to') || text(item, 'to_handle'),
+    subject: text(item, 'subject')
+  }
+}
+
 function compact<T>(values: (T | null)[]): T[] {
   return values.filter((value): value is T => value !== null)
 }
@@ -309,7 +393,10 @@ function sourceIssues(value: unknown): string[] {
   return issues
 }
 
-export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageSnapshot> {
+export async function collectSnapshot(
+  run: Runner = runOrcaJson,
+  scanArtifacts: ArtifactScanner = scanWorkflowArtifacts
+): Promise<UsageSnapshot> {
   const warnings: string[] = []
   async function safe(args: readonly string[], label: string): Promise<SourceResult> {
     try {
@@ -318,6 +405,13 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       const message = error instanceof Error ? error.message : String(error)
       warnings.push(`${label} 读取失败：${message}`)
       return { value: null, error: message }
+    }
+  }
+  async function attempt(args: readonly string[]): Promise<SourceResult> {
+    try {
+      return { value: await run(args) }
+    } catch (error) {
+      return { value: null, error: error instanceof Error ? error.message : String(error) }
     }
   }
 
@@ -352,7 +446,22 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
       source: 'plugins',
       listKey: 'plugins'
     },
-    { key: 'mcp', args: ['mcp', 'list'], label: 'MCP', source: 'mcp', listKey: 'servers' }
+    { key: 'mcp', args: ['mcp', 'list'], label: 'MCP', source: 'mcp', listKey: 'servers' },
+    { key: 'bots', args: ['bot', 'list'], label: 'Bot', source: 'bots', listKey: 'bots' },
+    {
+      key: 'orchestration',
+      args: ['orchestration', 'run-list', '--limit', '100'],
+      label: '编排运行',
+      source: 'orchestration',
+      listKey: 'runs'
+    },
+    {
+      key: 'orchestration-mail',
+      args: ['orchestration', 'inbox', '--limit', '100'],
+      label: '编排消息',
+      source: 'orchestration-mail',
+      listKey: 'messages'
+    }
   ]
 
   const results = await Promise.all(
@@ -472,6 +581,68 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
   const droppedMcp = rawMcp.length - mcp.length
   if (droppedMcp > 0) markPartial('mcp', droppedDetail(droppedMcp))
 
+  const rawBots = raw.get('bots') ?? []
+  const bots = compact(rawBots.map(parseBot))
+  const droppedBots = rawBots.length - bots.length
+  if (droppedBots > 0) markPartial('bots', droppedDetail(droppedBots))
+
+  const rawMessages = raw.get('orchestration-mail') ?? []
+  const orchestrationMessages = compact(rawMessages.map(parseOrchestrationMessage))
+  const droppedMessages = rawMessages.length - orchestrationMessages.length
+  if (droppedMessages > 0) markPartial('orchestration-mail', droppedDetail(droppedMessages))
+
+  const rawRuns = raw.get('orchestration') ?? []
+  const orchestrationMeta = compact(rawRuns.map(parseOrchestrationRunMeta))
+  const droppedRuns = rawRuns.length - orchestrationMeta.length
+  if (droppedRuns > 0) markPartial('orchestration', droppedDetail(droppedRuns))
+  const orchestrationDetailErrors: string[] = []
+  const orchestrationRuns: OrchestrationRun[] = await Promise.all(
+    orchestrationMeta.map(async (run) => {
+      if (run.legacy) return { ...run, tasks: [], gates: [] }
+      const [tasksResult, gatesResult] = await Promise.all([
+        attempt(['orchestration', 'task-list', '--run', run.id]),
+        attempt(['orchestration', 'gate-list', '--run', run.id])
+      ])
+      const tasks: OrchestrationTask[] = []
+      if (tasksResult.error) {
+        orchestrationDetailErrors.push(`${run.id} 任务：${tasksResult.error}`)
+      } else {
+        const payload = payloadArray(tasksResult.value, 'tasks')
+        if (!payload.ok) orchestrationDetailErrors.push(`${run.id} 任务：${payload.detail}`)
+        else {
+          const parsedTasks = compact(payload.items.map(parseOrchestrationTask))
+          const droppedTasks = payload.items.length - parsedTasks.length
+          if (droppedTasks > 0) {
+            orchestrationDetailErrors.push(`${run.id} 任务：${droppedDetail(droppedTasks)}`)
+          }
+          tasks.push(...parsedTasks)
+        }
+      }
+      const gates: DecisionGate[] = []
+      if (gatesResult.error) {
+        orchestrationDetailErrors.push(`${run.id} 决策门：${gatesResult.error}`)
+      } else {
+        const payload = payloadArray(gatesResult.value, 'gates')
+        if (!payload.ok) orchestrationDetailErrors.push(`${run.id} 决策门：${payload.detail}`)
+        else {
+          const parsedGates = compact(payload.items.map(parseDecisionGate))
+          const droppedGates = payload.items.length - parsedGates.length
+          if (droppedGates > 0) {
+            orchestrationDetailErrors.push(`${run.id} 决策门：${droppedDetail(droppedGates)}`)
+          }
+          gates.push(...parsedGates)
+        }
+      }
+      return { ...run, tasks, gates }
+    })
+  )
+  if (orchestrationDetailErrors.length > 0) {
+    markPartial(
+      'orchestration',
+      `编排任务/决策门读取不完整：${orchestrationDetailErrors.join('；')}`
+    )
+  }
+
   const automationItems = raw.get('automations') ?? []
   const runErrors: string[] = []
   const runIssues: string[] = []
@@ -562,6 +733,48 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
     if (runIssues.length > 0) warnings.push(`自动化运行记录覆盖不完整：${runIssues.join('；')}`)
   }
 
+  let artifacts: WorkflowArtifacts = {
+    features: [],
+    reviews: [],
+    scannedWorkspaces: 0,
+    unreadable: 0
+  }
+  const worktreeCoverage = coverage.find((item) => item.id === 'worktrees')
+  if (worktreeCoverage?.status === 'failed') {
+    // Artifact detection needs worktree roots. Scanning an empty list would look like a
+    // definitive absence of .scratch/.pstack-review pipelines.
+    const detail = `工作区列表不可用，未扫描工作流产物${worktreeCoverage.detail ? `：${worktreeCoverage.detail}` : ''}`
+    warnings.push(`工作流产物读取失败：${detail}`)
+    coverage.push({
+      id: 'artifacts',
+      label: '工作流产物',
+      status: 'failed',
+      detail
+    })
+  } else {
+    try {
+      artifacts = await scanArtifacts(worktrees)
+      const incompleteRoots = worktreeCoverage?.status !== 'ok'
+      const scanDetail =
+        artifacts.unreadable > 0
+          ? `${artifacts.unreadable} 个路径读取失败（扫描 ${artifacts.scannedWorkspaces} 个工作区）`
+          : `扫描 ${artifacts.scannedWorkspaces} 个工作区`
+      const detail = incompleteRoots ? `${scanDetail}；工作区列表不完整` : scanDetail
+      const status = artifacts.unreadable > 0 || incompleteRoots ? 'partial' : 'ok'
+      coverage.push({ id: 'artifacts', label: '工作流产物', status, detail })
+      if (status === 'partial') warnings.push(`工作流产物覆盖不完整：${detail}`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      warnings.push(`工作流产物读取失败：${message}`)
+      coverage.push({
+        id: 'artifacts',
+        label: '工作流产物',
+        status: 'failed',
+        detail: message
+      })
+    }
+  }
+
   return {
     generatedAt: Date.now(),
     worktrees,
@@ -571,6 +784,9 @@ export async function collectSnapshot(run: Runner = runOrcaJson): Promise<UsageS
     hosts,
     plugins,
     mcp,
+    bots,
+    orchestration: { runs: orchestrationRuns, messages: orchestrationMessages },
+    artifacts,
     coverage,
     warnings
   }
