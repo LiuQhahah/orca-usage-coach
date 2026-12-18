@@ -8,8 +8,10 @@ import type {
   Dimension,
   DimensionId,
   Metric,
+  PluginInfo,
   Recommendation,
   UsageReport,
+  RepoInfo,
   UsageSnapshot,
   Worktree
 } from './protocol'
@@ -46,6 +48,11 @@ function percent(part: number, total: number): number {
 
 function unique<T>(values: Iterable<T>): T[] {
   return [...new Set(values)]
+}
+
+function isOwnPlugin(plugin: PluginInfo): boolean {
+  const key = plugin.key.toLowerCase()
+  return key === 'usage-coach' || key.endsWith('.usage-coach')
 }
 
 function isActiveState(state: string): boolean {
@@ -291,29 +298,46 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const connectedRemote = remoteHosts.filter((host) => host.connected)
 
   // Only repos the person is actually touching matter for setup/archive coverage.
-  const relevantRepos = new Set<string>()
-  for (const worktree of nonMainGit) if (worktree.repo) relevantRepos.add(worktree.repo)
+  type RelevantRepo = { id: string; name: string }
+  const relevantRepos = new Map<string, RelevantRepo>()
+  const addRelevantRepo = (id: string, name: string): void => {
+    if (!id && !name) return
+    const key = id ? `id:${id}` : `name:${name}`
+    if (!relevantRepos.has(key)) relevantRepos.set(key, { id, name })
+  }
+  for (const worktree of nonMainGit) addRelevantRepo(worktree.repoId, worktree.repo)
   for (const agent of activeAgents) {
     const worktree = resolveWorktree(agent)
-    if (worktree?.repo) relevantRepos.add(worktree.repo)
-    else if (agent.repo) relevantRepos.add(agent.repo)
+    if (worktree) addRelevantRepo(worktree.repoId, worktree.repo)
+    else if (agent.repo) addRelevantRepo('', agent.repo)
   }
-  const relevant = unique(relevantRepos)
-  const setupRelevant = relevant.filter((repo) => {
-    const match = repos.find((item) => item.name === repo || item.path.endsWith(`/${repo}`))
-    return match?.setup.trim() !== ''
-  }).length
-  const archiveRelevant = relevant.filter((repo) => {
-    const match = repos.find((item) => item.name === repo || item.path.endsWith(`/${repo}`))
-    return match?.archive.trim() !== ''
-  }).length
+  const relevant = [...relevantRepos.values()]
+  const matchRepo = (repo: RelevantRepo): RepoInfo | undefined => {
+    if (repo.id) {
+      const byId = repos.find((item) => item.id === repo.id)
+      if (byId) return byId
+      // A repo list with IDs must not fall back to a display name that may collide.
+      if (repos.some((item) => item.id)) return undefined
+    }
+    if (!repo.name) return undefined
+    return repos.find((item) => item.name === repo.name || item.path.endsWith(`/${repo.name}`))
+  }
+  const setupRelevant = relevant.filter((repo) => matchRepo(repo)?.setup.trim() !== '').length
+  const archiveRelevant = relevant.filter((repo) => matchRepo(repo)?.archive.trim() !== '').length
 
   const mcpEnabledWorkspaces = mcp.reduce(
     (sum, server) => sum + server.enabledWorkspaceCount,
     0
   )
-  const mcpIdle = mcp.length > 0 && mcpEnabledWorkspaces === 0
-  const externalPlugins = plugins.filter((plugin) => !plugin.official && !plugin.bundled)
+  const idleMcp = mcp.filter(
+    (server) => server.enabledForNewWorkspaces && server.enabledWorkspaceCount === 0
+  )
+  const idleMcpNames = unique(idleMcp.map((server) => server.name).filter(Boolean))
+  const mcpIdle = idleMcp.length > 0
+  const activeMcp = mcp.filter((server) => server.enabledWorkspaceCount > 0)
+  const externalPlugins = plugins.filter(
+    (plugin) => !plugin.official && !plugin.bundled && !plugin.isDev && !isOwnPlugin(plugin)
+  )
 
   const hasAnyUsage = worktrees.length > 0 || agents.length > 0 || automations.length > 0
   const agentsAvailable = hasAnyUsage && sourceOk('agents') && sourceOk('worktrees')
@@ -430,7 +454,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         remoteHosts.length > 8 ? 15 : 10
       )
     }
-    addDeduction(infrastructureFindings, DEDUCTION_IDS.mcpIdle, 'MCP 服务没有应用到工作区', mcpIdle ? 10 : 0)
+    addDeduction(
+      infrastructureFindings,
+      DEDUCTION_IDS.mcpIdle,
+      'MCP 服务标记为默认启用，但没有应用到工作区',
+      mcpIdle ? 10 : 0
+    )
   }
 
   const hygieneFindings: Deduction[] = []
@@ -604,8 +633,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (sourceOk('plugins') && externalPlugins.length >= 1) {
       wins.push(`安装了 ${externalPlugins.length} 个扩展插件，正在扩展 Orca 工作流`)
     }
-    if (sourceOk('mcp') && mcp.length >= 1 && !mcpIdle) {
-      wins.push(`已接入 ${mcp.length} 个 MCP 服务`)
+    if (sourceOk('mcp') && activeMcp.length >= 1) {
+      wins.push(`已接入 ${activeMcp.length} 个 MCP 服务`)
     }
     if (sourceOk('worktrees') && folderWorkspaces.length >= 3) {
       wins.push(`用 ${folderWorkspaces.length} 个 folder workspace 管理非 Git 工作流`)
@@ -830,8 +859,8 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
         id: DEDUCTION_IDS.mcpIdle,
         severity: 'medium',
         dimension: 'infrastructure',
-        title: 'MCP 服务配置了但没有应用到任何工作区',
-        detail: `${mcp.length} 个 MCP 服务被标记为“新工作区默认启用”，但启用工作区数为 0。`,
+        title: 'MCP 服务标记为默认启用，但没有应用到工作区',
+        detail: `${idleMcpNames.length > 0 ? idleMcpNames.join('、') : `${idleMcp.length} 个 MCP 服务`} 被标记为“新工作区默认启用”，但启用工作区数为 0。`,
         action: '在目标工作区的 MCP 设置里实际启用，或关闭“新工作区默认启用”以减少配置漂移。',
         points: pointsFor('infrastructure', infrastructureFindings, [DEDUCTION_IDS.mcpIdle])
       })
@@ -852,12 +881,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     )
     const simulated = overallScore(withoutFindings)
     recommendation.points =
-      score === null || simulated === null ? 0 : Math.max(0, simulated - score)
+      score === null || simulated === null ? null : Math.max(0, simulated - score)
   }
 
   recommendations.sort(
     (left, right) =>
-      right.points - left.points ||
+      (right.points ?? -1) - (left.points ?? -1) ||
       SEVERITY_ORDER[left.severity] - SEVERITY_ORDER[right.severity]
   )
 

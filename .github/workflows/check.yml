@@ -12,9 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
@@ -36,24 +36,11 @@ jobs:
         run: |
           set -euo pipefail
           orca_version=1.4.312
-          for file in \
-            resources/plugins/declarative/orca.d.ts \
-            resources/plugins/declarative/orca-components.d.ts \
-            resources/plugins/declarative/orca-components-data.d.ts \
-            resources/plugins/declarative/orca-components-layout.d.ts \
-            resources/plugins/declarative/orca-runtime.mjs \
-            resources/plugins/declarative/orca-test-hooks.mjs \
-            resources/plugins/declarative/orca-test-register.mjs \
-            resources/plugins/declarative/orca-testing.mjs \
-            resources/plugins/types/orca-frame.d.ts \
-            resources/plugins/types/orca-host.d.ts \
-            resources/plugins/types/orca-services.d.ts \
-            resources/plugins/types/orca-testing.d.ts \
-            resources/plugins/types/orca-worker.d.ts
-          do
-            mkdir -p "$RUNNER_TEMP/$(dirname "$file")"
-            curl -fsSL "https://raw.githubusercontent.com/stablyai/orca/v${orca_version}/${file}" -o "$RUNNER_TEMP/${file}"
-          done
+          orca_commit=9e391d93703592dabfb638e4a057bd48c2c52d3e
+          git clone --depth 1 --branch "v${orca_version}" https://github.com/stablyai/orca.git "$RUNNER_TEMP/orca-src"
+          test "$(git -C "$RUNNER_TEMP/orca-src" rev-parse HEAD)" = "$orca_commit"
+          mkdir -p "$RUNNER_TEMP/resources"
+          cp -R "$RUNNER_TEMP/orca-src/resources/plugins" "$RUNNER_TEMP/resources/"
 
       - name: Check
         run: ./scripts/check.sh

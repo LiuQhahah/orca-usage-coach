@@ -29,7 +29,7 @@ orca plugin open <plugin-key> --panel usage-coach
 With no version specified, Orca installs the newest `vX.Y.Z` tag (or the default branch if there is none). To pin a version:
 
 ```sh
-orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
+orca plugin install LiuQhahah/orca-usage-coach@v0.1.1 --json
 ```
 
 ## What it looks at
@@ -39,13 +39,13 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 | Workspace isolation | 25% | non-main worktrees, active agent sessions on main, parallel active sessions in one workspace |
 | Agent collaboration | 20% | active vs historical sessions, working/waiting/blocked states |
 | Automation reliability | 20% | enabled automations, per-automation failed runs, failure output (for example `command not found`) |
-| Configuration & integration | 15% | setup/archive hooks on repos in active use, remote host connections, MCP enablement |
+| Configuration & integration | 15% | setup/archive hooks on repos in active use, remote host connections, MCP servers default-enabled for new workspaces |
 | Daily tidiness | 20% | non-main worktrees idle for 7 days, inactive worktrees left behind, status/comment coverage, terminal count |
 
 ## How scoring works
 
 - Each dimension starts at 100. A rule deducts points only when its signal is present in the snapshot; the panel lists those deductions under the dimension.
-- The total is the weighted sum of dimension scores. Recommendations carry the exact overall points recovered by removing that finding (0 when the dimension is already at its floor), and are ranked by that impact.
+- The total is the weighted sum of dimension scores. Recommendations carry the exact overall points recovered by removing that finding (0 when the dimension is already at its floor), and are ranked by that impact. When the overall score is withheld, the estimated points are withheld too instead of being shown as 0.
 - A failed or incomplete source (missing CLI output, a truncated page, omitted hosts) is marked in the report. If any dimension has no trustworthy data, the total score is withheld (`NA`) and recommendations that depend on that data are suppressed.
 - A report with no usable Orca usage is `insufficient`, not a low score. A stored report created by an older report schema is rescanned.
 - The score is a **nudge, not an audit**: it rewards reproducible isolation, reliable automation, and clean handoffs, not simply opening more terminals.
@@ -57,6 +57,8 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 ```
 
 The script runs `orca plugin types .`, `orca plugin validate .`, `orca plugin test .`, `orca plugin check .` and a TypeScript check. For TypeScript it uses an installed `tsc` when available; otherwise it uses a pinned TypeScript version through `npx`, with the npm cache under the system temporary directory so the global npm cache is not touched.
+
+GitHub Actions runs the same checks on Ubuntu against Orca 1.4.312. The workflow pins the action revisions and the Orca download checksum, and checks out the exact Orca commit before copying its plugin authoring resources.
 
 `orca plugin check` renders the panel with the deterministic report in `src/fixtures.ts` and does not depend on the live CLI. The real data path runs when the worker opens the panel without a cached report, or when you click **Rescan**.
 
@@ -96,10 +98,13 @@ orca plugin dev request . usage.refresh
 
 ## Notes
 
-- Setup/archive script coverage counts only repos in active use (non-main git worktrees or repos with active agent sessions), so it is not diluted by dormant repositories.
+- Setup/archive script coverage counts only repos in active use (non-main git worktrees or repos with active agent sessions), so it is not diluted by dormant repositories. It matches repos by Orca repo ID when available, so two repos with the same display name do not inherit each other's hooks.
 - Failing automations use each automation's own run list and only its six most recent runs; older failures do not count against the current score. The report can name "agent missing / not on PATH" when that automation's output contains `command not found: <agent>`.
 - An unresolved active agent session withholds the workspace-isolation score only; the agent-collaboration and daily-tidiness dimensions still score what they can see.
 - Cleanup advice starts with `orca workspace cleanup preview --json`; the preview decides what Orca would actually remove, so the report does not assume every inactive worktree is removable.
+- An MCP deduction applies only to servers marked as enabled for new workspaces that have no enabled workspace. Servers deliberately disabled for new workspaces are left alone.
+- Plugin praise ignores Orca Usage Coach itself, official/bundled plugins, and local dev plugins.
+- The panel copy and recommendations are currently in Chinese; this README is bilingual. Contributions adding other languages are welcome.
 - Scores change with Orca state; the panel button forces a fresh scan. If the CLI is temporarily unavailable, the panel shows the failure instead of silently overwriting new results with stale data.
 
 ## License

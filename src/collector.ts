@@ -98,6 +98,7 @@ function parseWorktree(value: unknown): Worktree | null {
   if (!id) return null
   return {
     id,
+    repoId: text(item, 'repoId'),
     repo: text(item, 'repo'),
     hostId: text(item, 'hostId'),
     name: text(item, 'displayName') || text(item, 'branch') || id,
@@ -225,6 +226,7 @@ function parseRepo(value: unknown): RepoInfo | null {
   const hooks = record(item.hookSettings)
   const scripts = record(hooks?.scripts)
   return {
+    id: text(item, 'id'),
     name: text(item, 'displayName') || text(item, 'path'),
     path: text(item, 'path'),
     kind: text(item, 'kind'),

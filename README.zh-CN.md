@@ -29,7 +29,7 @@ orca plugin open <plugin-key> --panel usage-coach
 不指定版本时，Orca 会安装最新的 `vX.Y.Z` tag；没有 tag 时安装默认分支。指定版本：
 
 ```sh
-orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
+orca plugin install LiuQhahah/orca-usage-coach@v0.1.1 --json
 ```
 
 ## 它看什么
@@ -39,13 +39,13 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 | 工作区隔离 | 25% | 非 main 工作区、main 上的活跃 agent 会话、同一工作区的并行活跃会话 |
 | Agent 协作 | 20% | 活跃与历史会话、working/waiting/blocked 状态 |
 | 自动化可靠性 | 20% | 启用的自动化、逐个自动化的失败运行、失败日志（例如 `command not found`） |
-| 配置与集成 | 15% | 常用仓库的 setup/archive hook、远程主机连接、MCP 启用情况 |
+| 配置与集成 | 15% | 常用仓库的 setup/archive hook、远程主机连接、标记为新工作区默认启用的 MCP 服务 |
 | 日常整理 | 20% | 7 天无活动的非 main 工作区、inactive 未清理、状态/评论覆盖、终端数量 |
 
 ## 评分方式
 
 - 每个维度从 100 分开始，只在快照里出现对应信号时扣分；面板会在维度卡片下列出这些扣分项。
-- 总分是五个维度的加权和。每条建议会给出按“移除这条扣分项”重算得到的准确综合分增量（该维度已到下限时为 0），并按影响排序。
+- 总分是五个维度的加权和。每条建议会给出按“移除这条扣分项”重算得到的准确综合分增量（该维度已到下限时为 0），并按影响排序。总分暂不给出时，建议也不会把这些增量显示成 0。
 - 读取失败或不完整的数据源（CLI 输出缺失、结果截断、主机未覆盖）会在报告里单独标出。只要有维度缺少可信数据，总分就暂不给出（`NA`），依赖该数据的建议也不会生成。
 - 完全没有可评估的 Orca 使用数据时标记为 `insufficient`，而不是给低分。旧 schema 的缓存报告会重新扫描。
 - 评分是**改进提示**而不是审计结论：它偏好可复现的隔离、可靠自动化和整洁的交接，不奖励单纯“开了更多终端”。
@@ -57,6 +57,8 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.1.0 --json
 ```
 
 脚本依次执行 `orca plugin types .`、`orca plugin validate .`、`orca plugin test .`、`orca plugin check .` 和 TypeScript 检查。类型检查优先使用已安装的 `tsc`；没有时通过 `npx` 使用固定版本的 TypeScript，并把 npm 缓存放进系统临时目录，避免污染全局 npm 缓存。
+
+GitHub Actions 会在 Ubuntu 上针对 Orca 1.4.312 运行同一套检查。工作流锁定 action 版本和 Orca 下载文件的校验和，并在复制插件编写资源前核对 Orca 的精确 commit。
 
 `orca plugin check` 使用 `src/fixtures.ts` 里的确定性报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在还没有缓存报告时首次打开，或点击“重新扫描”时执行。
 
@@ -96,10 +98,13 @@ orca plugin dev request . usage.refresh
 
 ## 注意
 
-- 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或活跃 agent 会话涉及的仓库），不会被大量休眠仓库稀释。
+- 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或活跃 agent 会话涉及的仓库），不会被大量休眠仓库稀释。匹配时优先使用 Orca 的仓库 ID，因此两个显示名相同的仓库不会互相套用 hook。
 - 自动化失败按每个自动化自己的运行记录计算，且只取最近 6 次运行；更早的失败不计入当前分数。当该自动化的输出包含 `command not found: <agent>` 时，报告能直接指出“agent 未安装/不在 PATH”。
 - 活跃 agent 会话无法匹配到工作区时，只暂不给出工作区隔离维度分数；Agent 协作和日常整理维度仍按可见数据评分。
 - 清理建议以 `orca workspace cleanup preview --json` 开头；最终是否移除由 Orca 的预览规则决定，报告不会假设所有 inactive 工作区都能删。
+- MCP 扣分只针对标记为“新工作区默认启用”、却没有任何启用工作区的服务；明确关闭默认启用的服务不会被误判。
+- 表扬扩展插件时会排除 Orca Usage Coach 自身、官方/内置插件和本地开发插件。
+- 面板文案和改进建议目前为中文，README 提供中英双语；欢迎补充其他语言。
 - 报告里的分数会随着 Orca 状态变化；面板按钮会强制重新采集。若 CLI 暂时不可用，面板显示失败原因，不会用旧数据静默覆盖新结果。
 
 ## License
