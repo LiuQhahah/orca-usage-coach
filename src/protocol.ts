@@ -68,8 +68,8 @@ export type Recommendation = {
   title: string
   detail: string
   action: string
-  /** Estimated overall points recovered by resolving this recommendation. */
-  points: number
+  /** Estimated overall points recovered by resolving this recommendation; null when no total score exists. */
+  points: number | null
 }
 
 export type Metric = {
@@ -93,12 +93,13 @@ export type UsageReport = {
   coverage: SourceCoverage[]
 }
 
-export const REPORT_SCHEMA_VERSION = 2
+export const REPORT_SCHEMA_VERSION = 3
 
 // ---- Raw data collected from the Orca CLI ------------------------------------------------
 
 export type Worktree = {
   id: string
+  repoId: string
   repo: string
   hostId: string
   name: string
@@ -153,6 +154,7 @@ export type Automation = {
 }
 
 export type RepoInfo = {
+  id: string
   name: string
   path: string
   kind: string

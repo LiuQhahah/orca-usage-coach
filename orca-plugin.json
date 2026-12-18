@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "usage-coach",
   "name": "Orca Usage Coach",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Inspect Orca usage, score five dimensions, and suggest concrete improvements.",
   "author": {
     "name": "LiuQhahah",

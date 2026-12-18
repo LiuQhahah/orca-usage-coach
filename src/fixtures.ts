@@ -8,6 +8,7 @@ function worktree(overrides: Partial<Worktree> & { id: string; name: string }): 
   const { id, name, ...rest } = overrides
   return {
     id,
+    repoId: rest.repoId ?? `repo-${rest.repo ?? name}`,
     repo: rest.repo ?? name,
     hostId: rest.hostId ?? 'local',
     name,
@@ -154,6 +155,7 @@ export function sampleSnapshot(): UsageSnapshot {
     ],
     repos: [
       {
+        id: 'repo-Atlas',
         name: 'Atlas',
         path: '/tmp/Atlas',
         kind: 'git',
@@ -162,6 +164,7 @@ export function sampleSnapshot(): UsageSnapshot {
         visibility: 'hide'
       },
       {
+        id: 'repo-metrics-db',
         name: 'metrics-db',
         path: '/tmp/metrics-db',
         kind: 'git',
@@ -170,6 +173,7 @@ export function sampleSnapshot(): UsageSnapshot {
         visibility: 'hide'
       },
       {
+        id: 'repo-dashboard-web',
         name: 'dashboard-web',
         path: '/tmp/dashboard-web',
         kind: 'git',
@@ -178,6 +182,7 @@ export function sampleSnapshot(): UsageSnapshot {
         visibility: 'hide'
       },
       {
+        id: 'repo-docs',
         name: 'docs',
         path: '/tmp/docs',
         kind: 'git',

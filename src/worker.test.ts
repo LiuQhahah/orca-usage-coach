@@ -149,6 +149,7 @@ test('automation points and summary use each automation own run list', () => {
   assert.ok(first)
   assert.ok(second)
   assert.equal(first.points, baselineFirst.points)
+  assert.ok(second.points !== null)
   assert.ok(second.points > 0)
 
   const summary = report.dimensions.find((item) => item.id === 'automations')?.summary ?? ''
@@ -420,6 +421,7 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
         worktrees: [
           {
             worktreeId: 'w1',
+            repoId: 'demo-repo',
             repo: 'demo',
             displayName: 'feature',
             path: '/tmp/demo-feature',
@@ -438,6 +440,7 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
       return {
         repos: [
           {
+            id: 'demo-repo',
             displayName: 'demo',
             path: '/tmp/demo',
             kind: 'git',
@@ -522,6 +525,8 @@ test('collector maps Orca CLI payloads and survives one failing source', async (
   assert.equal(snapshot.worktrees[0].name, 'feature')
   assert.equal(snapshot.worktrees[0].isMain, false)
   assert.equal(snapshot.worktrees[0].liveTerminals, 2)
+  assert.equal(snapshot.worktrees[0].repoId, 'demo-repo')
+  assert.equal(snapshot.repos[0].id, 'demo-repo')
   assert.equal(snapshot.repos[0].setup, 'npm ci')
   assert.equal(snapshot.agents[0].agent, 'dsh')
   assert.equal(snapshot.automations[0].runs[0].status, 'dispatch_failed')
@@ -982,4 +987,147 @@ test('recommendation points are zero when the dimension is already at the floor'
   )
   assert.ok(recommendations.length > 0)
   assert.ok(recommendations.every((item) => item.points === 0))
+})
+
+
+test('MCP deduction only flags servers default-enabled with no workspace use', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.mcp = [
+    { name: 'default-idle', enabledForNewWorkspaces: true, enabledWorkspaceCount: 0 },
+    { name: 'intentionally-off', enabledForNewWorkspaces: false, enabledWorkspaceCount: 0 },
+    { name: 'in-use', enabledForNewWorkspaces: false, enabledWorkspaceCount: 1 }
+  ]
+  const report = analyzeUsage(snapshot)
+  const finding = report.dimensions
+    .find((dimension) => dimension.id === 'infrastructure')
+    ?.findings.find((item) => item.id === 'mcp-idle')
+  assert.ok(finding)
+  const recommendation = report.recommendations.find((item) => item.id === 'mcp-idle')
+  assert.ok(recommendation)
+  assert.ok((recommendation.detail ?? '').includes('default-idle'))
+  assert.ok(!(recommendation.detail ?? '').includes('intentionally-off'))
+  assert.ok(!(recommendation.detail ?? '').includes('in-use'))
+  assert.ok(report.wins.some((win) => win.includes('1 个 MCP 服务')))
+})
+
+test('MCP servers deliberately disabled for new workspaces are not treated as idle', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.mcp = [
+    { name: 'manual-only', enabledForNewWorkspaces: false, enabledWorkspaceCount: 0 }
+  ]
+  const report = analyzeUsage(snapshot)
+  assert.equal(
+    report.dimensions
+      .find((dimension) => dimension.id === 'infrastructure')
+      ?.findings.some((item) => item.id === 'mcp-idle'),
+    false
+  )
+  assert.equal(report.recommendations.some((item) => item.id === 'mcp-idle'), false)
+})
+
+test('recommendations withhold estimated points when the total score is unavailable', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'mcp' ? { ...item, status: 'failed', detail: 'unavailable' } : item
+  )
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, null)
+  const recommendation = report.recommendations.find(
+    (item) => item.id === 'automation-failing-auto-1'
+  )
+  assert.ok(recommendation)
+  assert.equal(recommendation.points, null)
+})
+
+test('plugin win excludes the coach itself and local dev plugins', () => {
+  const snapshot = sampleSnapshot()
+  snapshot.plugins = [
+    {
+      key: 'local.usage-coach',
+      name: 'Orca Usage Coach',
+      version: '0.1.0',
+      status: 'running',
+      isDev: true,
+      official: false,
+      bundled: false,
+      capabilities: 1
+    },
+    {
+      key: 'local.workbench',
+      name: 'Workbench',
+      version: '0.1.1',
+      status: 'idle',
+      isDev: true,
+      official: false,
+      bundled: false,
+      capabilities: 2
+    }
+  ]
+  let report = analyzeUsage(snapshot)
+  assert.equal(report.wins.some((win) => win.includes('扩展插件')), false)
+
+  snapshot.plugins.push({
+    key: 'octo.usage-coach',
+    name: 'Orca Usage Coach',
+    version: '0.1.1',
+    status: 'running',
+    isDev: false,
+    official: false,
+    bundled: false,
+    capabilities: 1
+  })
+  snapshot.plugins.push({
+    key: 'octo.other',
+    name: 'Other Plugin',
+    version: '0.1.0',
+    status: 'running',
+    isDev: false,
+    official: false,
+    bundled: false,
+    capabilities: 1
+  })
+  report = analyzeUsage(snapshot)
+  const win = report.wins.find((item) => item.includes('扩展插件'))
+  assert.ok(win)
+  assert.ok(win.includes('1 个'))
+})
+
+test('repo hook coverage uses repo identity when display names collide', () => {
+  const snapshot = sampleSnapshot()
+  const forkA = 'repo-fork-a'
+  const forkB = 'repo-fork-b'
+  snapshot.worktrees = snapshot.worktrees.map((worktree) =>
+    worktree.kind === 'git' && !worktree.isMain
+      ? { ...worktree, repo: 'shared', repoId: worktree.id === 'w-cedar' ? forkA : forkB }
+      : worktree
+  )
+  snapshot.agents = snapshot.agents.map((agent) =>
+    agent.id === 'a-atlas' || agent.id === 'a-docs'
+      ? { ...agent, state: 'done' }
+      : agent
+  )
+  snapshot.repos = [
+    {
+      id: forkA,
+      name: 'shared',
+      path: '/tmp/fork-a/shared',
+      kind: 'git',
+      setup: 'npm ci',
+      archive: '',
+      visibility: 'hide'
+    },
+    {
+      id: forkB,
+      name: 'shared',
+      path: '/tmp/fork-b/shared',
+      kind: 'git',
+      setup: '',
+      archive: '',
+      visibility: 'hide'
+    }
+  ]
+  const report = analyzeUsage(snapshot)
+  const summary =
+    report.dimensions.find((dimension) => dimension.id === 'infrastructure')?.summary ?? ''
+  assert.ok(summary.includes('setup 覆盖 1/2'), summary)
 })

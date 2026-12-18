@@ -115,7 +115,9 @@ function RecommendationView({ item, index }: { item: Recommendation; index: numb
         </Text>
         <Text size="sm">{item.action}</Text>
         <Text muted size="xs">
-          预计可改善综合分 +{item.points}
+          {item.points === null
+            ? '数据不足，暂不估算可改善分数'
+            : `预计可改善综合分 +${item.points}`}
         </Text>
       </Stack>
     </Collapsible>

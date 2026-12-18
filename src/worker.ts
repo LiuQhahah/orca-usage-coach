@@ -59,7 +59,7 @@ function isRecommendation(value: unknown): boolean {
     typeof value.title === 'string' &&
     typeof value.detail === 'string' &&
     typeof value.action === 'string' &&
-    isNumber(value.points)
+    (value.points === null || isNumber(value.points))
   )
 }
 
