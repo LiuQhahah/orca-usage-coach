@@ -1,4 +1,4 @@
-// The Usage Coach panel: one score, five dimensions, evidence and next actions.
+// The Usage Coach panel: one score, six dimensions, a workflow profile, evidence and next actions.
 import {
   atom,
   Badge,
@@ -23,7 +23,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Recommendation, Severity, UsageReport } from './protocol'
+import type { Recommendation, Severity, UsageReport, WorkflowPattern } from './protocol'
 
 const report = atom<UsageReport | null>(null)
 const loading = atom(true)
@@ -83,9 +83,22 @@ function severityLabel(severity: Severity): string {
 function dimensionLabel(id: Recommendation['dimension']): string {
   if (id === 'workspace') return '工作区隔离'
   if (id === 'agents') return 'Agent 协作'
+  if (id === 'workflows') return '工作流编排'
   if (id === 'automations') return '自动化可靠性'
   if (id === 'infrastructure') return '配置与集成'
   return '日常整理'
+}
+
+function workflowStatusLabel(workflow: WorkflowPattern): string {
+  if (workflow.status === 'detected') return `${workflow.count} 项`
+  if (workflow.status === 'unknown') return '数据不可用'
+  return '未检测到'
+}
+
+function workflowBadgeLabel(workflow: WorkflowPattern): string {
+  if (workflow.status === 'detected') return '已识别'
+  if (workflow.status === 'unknown') return '数据缺口'
+  return '未发现'
 }
 
 function severityTone(severity: Severity): 'danger' | 'warning' | 'accent' | 'neutral' {
@@ -164,7 +177,7 @@ export default function Panel() {
         <Stack gap="xs">
           <Heading level={1}>Orca 使用体检</Heading>
           <Text muted size="xs">
-            从工作区、agent、自动化、配置和整理五个维度打分
+            从工作区、agent、工作流、自动化、配置和整理六个维度打分
           </Text>
         </Stack>
         <Button variant="outline" size="sm" onPress={() => void scan(true)} disabled={busy}>
@@ -203,7 +216,7 @@ export default function Panel() {
       </Card>
 
       <Stack gap="sm">
-        <Heading level={2}>五个维度</Heading>
+        <Heading level={2}>六个维度</Heading>
         <Grid columns={2} gap="sm">
           {current.dimensions.map((dimension) => (
             <Card
@@ -225,6 +238,41 @@ export default function Panel() {
                 {dimension.findings.map((finding) => (
                   <Text key={finding.id} muted size="xs">
                     −{finding.points} · {finding.label}
+                  </Text>
+                ))}
+              </Stack>
+            </Card>
+          ))}
+        </Grid>
+      </Stack>
+
+      <Stack gap="sm">
+        <Heading level={2}>工作流画像</Heading>
+        <Text muted size="xs">
+          基于工作区、Agent 会话、Bot、Orca 编排记录和本地工作流产物识别；使用更多模式不等于更好。
+        </Text>
+        <Grid columns={2} gap="sm">
+          {current.workflows.map((workflow) => (
+            <Card
+              key={workflow.id}
+              title={`${workflow.label} · ${workflowStatusLabel(workflow)}`}
+            >
+              <Stack gap="xs">
+                <Badge
+                  tone={
+                    workflow.status === 'detected'
+                      ? 'success'
+                      : workflow.status === 'unknown'
+                        ? 'warning'
+                        : 'neutral'
+                  }
+                >
+                  {workflowBadgeLabel(workflow)}
+                </Badge>
+                <Text size="xs">{workflow.summary}</Text>
+                {workflow.evidence.map((line, index) => (
+                  <Text key={`${line}-${index}`} muted size="xs">
+                    {line}
                   </Text>
                 ))}
               </Stack>

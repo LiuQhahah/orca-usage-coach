@@ -13,17 +13,22 @@ import type {
   UsageReport,
   RepoInfo,
   UsageSnapshot,
+  WorkflowPattern,
   Worktree
 } from './protocol'
 
 const DAY = 24 * 60 * 60 * 1000
 const WEIGHTS: Record<DimensionId, number> = {
   workspace: 25,
-  agents: 20,
-  automations: 20,
-  infrastructure: 15,
+  agents: 15,
+  workflows: 15,
+  automations: 15,
+  infrastructure: 10,
   hygiene: 20
 }
+const REVIEW_BOT_PATTERN = /review|security|check|verify|audit|评审|审查|安全|检查|验证/i
+const RESOLVED_GATE_PATTERN = /resolved|approved|denied|completed|closed|cancel/i
+const STALLED_TASK_PATTERN = /block|fail|stuck/i
 const SEVERITY_ORDER: Record<Recommendation['severity'], number> = {
   critical: 0,
   high: 1,
@@ -161,6 +166,10 @@ function recommendationFindingIds(id: string): readonly DeductionId[] {
       return [DEDUCTION_IDS.remoteHosts]
     case DEDUCTION_IDS.mcpIdle:
       return [DEDUCTION_IDS.mcpIdle]
+    case DEDUCTION_IDS.workflowQueueStalled:
+      return [DEDUCTION_IDS.workflowQueueStalled]
+    case DEDUCTION_IDS.workflowGatesPending:
+      return [DEDUCTION_IDS.workflowGatesPending]
     default:
       return []
   }
@@ -175,6 +184,14 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const hosts = snapshot.hosts
   const plugins = snapshot.plugins
   const mcp = snapshot.mcp
+  const bots = snapshot.bots ?? []
+  const orchestration = snapshot.orchestration ?? { runs: [], messages: [] }
+  const artifacts = snapshot.artifacts ?? {
+    features: [],
+    reviews: [],
+    scannedWorkspaces: 0,
+    unreadable: 0
+  }
   const coverage = snapshot.coverage ?? []
   const coverageById = new Map(coverage.map((item) => [item.id, item]))
   const sourceOk = (id: (typeof coverage)[number]['id']): boolean => {
@@ -339,10 +356,63 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     (plugin) => !plugin.official && !plugin.bundled && !plugin.isDev && !isOwnPlugin(plugin)
   )
 
+  const features = artifacts.features
+  const reviews = artifacts.reviews
+  const doneIssues = features.reduce((sum, feature) => sum + feature.done, 0)
+  const pendingReady = features.reduce((sum, feature) => sum + feature.readyForAgent, 0)
+  const pendingHuman = features.reduce((sum, feature) => sum + feature.readyForHuman, 0)
+  const pendingTriage = features.reduce((sum, feature) => sum + feature.needsTriage, 0)
+  const otherIssues = features.reduce((sum, feature) => sum + feature.other, 0)
+  const featureIssues = doneIssues + pendingReady + pendingHuman + pendingTriage + otherIssues
+  const realRuns = orchestration.runs.filter((run) => !run.legacy)
+  const orchestrationMessages = orchestration.messages
+  const reviewBots = bots.filter((bot) =>
+    REVIEW_BOT_PATTERN.test(`${bot.name} ${bot.specialty}`)
+  )
+  const pausedBots = bots.filter((bot) => bot.paused).length
+  const pendingGates = realRuns.flatMap((run) =>
+    run.gates
+      .filter(
+        (gate) => gate.status.trim() !== '' && !RESOLVED_GATE_PATTERN.test(gate.status)
+      )
+      .map((gate) => ({ run, gate }))
+  )
+  const stalledTasks = realRuns.flatMap((run) =>
+    run.tasks
+      .filter((task) => STALLED_TASK_PATTERN.test(task.status))
+      .map((task) => ({ run, task }))
+  )
+  const gitWorktreeCounts = new Map<string, { name: string; count: number }>()
+  for (const worktree of worktrees) {
+    if (worktree.kind !== 'git') continue
+    const key = `${worktree.hostId}\u0000${worktree.repoId || worktree.repo || worktree.id}`
+    const entry = gitWorktreeCounts.get(key)
+    if (entry) entry.count += 1
+    else {
+      gitWorktreeCounts.set(key, {
+        name: worktree.repo || worktree.repoId || worktree.id,
+        count: 1
+      })
+    }
+  }
+  const multiWorktreeRepos = [...gitWorktreeCounts.values()]
+    .filter((entry) => entry.count > 1)
+    .sort((left, right) => right.count - left.count)
+  const agentTypeCounts = new Map<string, number>()
+  for (const agent of agents) {
+    if (!agent.agent) continue
+    agentTypeCounts.set(agent.agent, (agentTypeCounts.get(agent.agent) ?? 0) + 1)
+  }
+  const topAgentTypes = [...agentTypeCounts.entries()]
+    .sort((left, right) => right[1] - left[1])
+    .slice(0, 3)
+    .map(([agent, count]) => `${agent} ×${count}`)
+
   const hasAnyUsage = worktrees.length > 0 || agents.length > 0 || automations.length > 0
   const agentsAvailable = hasAnyUsage && sourceOk('agents') && sourceOk('worktrees')
   const workspaceAvailable = agentsAvailable && activeUnresolved.length === 0
   const hygieneAvailable = agentsAvailable
+  const workflowAvailable = agentsAvailable && sourceOk('artifacts')
   const automationAvailable =
     hasAnyUsage && sourceOk('automations') && automationRunsKnown
   const infrastructureAvailable =
@@ -352,6 +422,318 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     sourceOk('mcp') &&
     sourceOk('worktrees') &&
     sourceOk('agents')
+
+  // ---- Workflow profile --------------------------------------------------------------------
+  // Detects the orchestration shapes currently visible in Orca state. These are descriptive:
+  // using more patterns is not inherently better, so only stalled queues/gates are penalized.
+  const workflowsSourceOk = sourceOk('worktrees') && sourceOk('agents')
+  const artifactsSourceOk = sourceOk('artifacts')
+  const botsSourceOk = sourceOk('bots')
+  const orchestrationSourceOk = sourceOk('orchestration')
+  const mailSourceOk = sourceOk('orchestration-mail')
+  const workflowPatterns: WorkflowPattern[] = []
+
+  if (!workflowsSourceOk) {
+    workflowPatterns.push({
+      id: 'serial',
+      label: '串行 Pipeline',
+      status: 'unknown',
+      count: 0,
+      summary: '工作区或 Agent 会话数据不完整，无法判断。',
+      evidence: []
+    })
+  } else if (agents.length === 0) {
+    workflowPatterns.push({
+      id: 'serial',
+      label: '串行 Pipeline',
+      status: 'not-detected',
+      count: 0,
+      summary: '还没有检测到 Agent 会话。',
+      evidence: []
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'serial',
+      label: '串行 Pipeline',
+      status: 'detected',
+      count: agents.length,
+      summary: `${agents.length} 个 Agent 会话（活跃 ${activeAgents.length} / 历史 ${historicalAgents.length}）；活跃会话分布在 ${sessionsByWorktree.size} 个工作区，同一工作区并行活跃会话 ${duplicateGroups.length} 组。`,
+      evidence: topAgentTypes.length > 0 ? [`agent 分布：${topAgentTypes.join('、')}`] : []
+    })
+  }
+
+  if (!sourceOk('worktrees')) {
+    workflowPatterns.push({
+      id: 'parallel-worktrees',
+      label: '并行工作区',
+      status: 'unknown',
+      count: 0,
+      summary: '工作区数据不完整，无法判断。',
+      evidence: []
+    })
+  } else if (nonMain.length >= 2) {
+    workflowPatterns.push({
+      id: 'parallel-worktrees',
+      label: '并行工作区',
+      status: 'detected',
+      count: nonMain.length,
+      summary: `${nonMain.length} 个非 main 工作区（git ${nonMainGit.length} / folder ${folderWorkspaces.length}），${multiWorktreeRepos.length} 个仓库存在多个 worktree。`,
+      evidence: multiWorktreeRepos
+        .slice(0, 3)
+        .map((repo) => `${repo.name} ×${repo.count}`)
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'parallel-worktrees',
+      label: '并行工作区',
+      status: 'not-detected',
+      count: nonMain.length,
+      summary: `非 main 工作区只有 ${nonMain.length} 个，尚未形成多工作区并行。`,
+      evidence: []
+    })
+  }
+
+  if (!artifactsSourceOk) {
+    workflowPatterns.push({
+      id: 'skill-pipeline',
+      label: '技能阶段流水线',
+      status: 'unknown',
+      count: 0,
+      summary: '工作流产物数据不可用，无法判断。',
+      evidence: []
+    })
+  } else if (features.length > 0) {
+    const stageParts = [
+      `done ${doneIssues}`,
+      `ready-for-agent ${pendingReady}`,
+      `ready-for-human ${pendingHuman}`,
+      `needs-triage ${pendingTriage}`
+    ]
+    if (otherIssues > 0) stageParts.push(`其他 ${otherIssues}`)
+    workflowPatterns.push({
+      id: 'skill-pipeline',
+      label: '技能阶段流水线',
+      status: 'detected',
+      count: features.length,
+      summary: `${features.length} 个 .scratch 技能流水线，共 ${featureIssues} 个票据：${stageParts.join('、')}。`,
+      evidence: [...features]
+        .filter((feature) => feature.readyForAgent + feature.readyForHuman + feature.needsTriage > 0)
+        .sort(
+          (left, right) =>
+            right.readyForAgent +
+              right.needsTriage -
+              (left.readyForAgent + left.needsTriage)
+        )
+        .slice(0, 3)
+        .map((feature) => {
+          const parts: string[] = []
+          if (feature.readyForAgent > 0) parts.push(`${feature.readyForAgent} ready-for-agent`)
+          if (feature.readyForHuman > 0) parts.push(`${feature.readyForHuman} ready-for-human`)
+          if (feature.needsTriage > 0) parts.push(`${feature.needsTriage} 待分诊`)
+          return `${feature.feature}（${feature.repo || feature.workspace}）：${parts.join(' / ')}`
+        })
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'skill-pipeline',
+      label: '技能阶段流水线',
+      status: 'not-detected',
+      count: 0,
+      summary: '未检测到项目根目录下的 .scratch 特性产物。',
+      evidence: []
+    })
+  }
+
+  if (!artifactsSourceOk && !botsSourceOk) {
+    workflowPatterns.push({
+      id: 'verification-loop',
+      label: '独立验证闭环',
+      status: 'unknown',
+      count: 0,
+      summary: '评审产物和 Bot 数据都不可用，无法判断。',
+      evidence: []
+    })
+  } else if (reviews.length > 0 || reviewBots.length > 0) {
+    const parts: string[] = []
+    if (artifactsSourceOk) {
+      const finalReports = reviews.filter((review) => review.finalReport).length
+      parts.push(
+        `${reviews.length} 个 .pstack-review 评审产物${finalReports > 0 ? `（${finalReports} 个含 final-report）` : ''}`
+      )
+    }
+    if (botsSourceOk) parts.push(`${reviewBots.length} 个评审/安全类 Bot`)
+    const evidence: string[] = []
+    if (artifactsSourceOk) {
+      for (const review of reviews.slice(0, 3)) {
+        const location =
+          review.repo && review.repo !== review.workspace
+            ? `${review.repo}/${review.workspace}`
+            : review.workspace
+        evidence.push(
+          `${location}：${review.files} 个文件${review.finalReport ? '（含 final-report）' : ''}`
+        )
+      }
+    }
+    if (botsSourceOk) {
+      for (const bot of reviewBots.slice(0, 3)) evidence.push(`Bot：${bot.name}`)
+    }
+    workflowPatterns.push({
+      id: 'verification-loop',
+      label: '独立验证闭环',
+      status: 'detected',
+      count: (artifactsSourceOk ? reviews.length : 0) + (botsSourceOk ? reviewBots.length : 0),
+      summary: `${parts.join('；')}。`,
+      evidence
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'verification-loop',
+      label: '独立验证闭环',
+      status: 'not-detected',
+      count: 0,
+      summary: '未检测到 .pstack-review 评审产物或评审/安全类 Bot。',
+      evidence: []
+    })
+  }
+
+  if (!sourceOk('automations')) {
+    workflowPatterns.push({
+      id: 'scheduled-automation',
+      label: '定时自动化',
+      status: 'unknown',
+      count: 0,
+      summary: '自动化数据不完整，无法判断。',
+      evidence: []
+    })
+  } else if (automations.length > 0) {
+    workflowPatterns.push({
+      id: 'scheduled-automation',
+      label: '定时自动化',
+      status: 'detected',
+      count: automations.length,
+      summary: `配置 ${automations.length} 个定时自动化，启用 ${enabledAutomations.length} 个${failingEnabled.length > 0 ? `，${failingEnabled.length} 个最近有失败` : ''}。`,
+      evidence: automations
+        .slice(0, 3)
+        .map(
+          (automation) =>
+            `${automation.name}（${automation.enabled ? '已启用' : '未启用'}${automation.agentId ? `，${automation.agentId}` : ''}）`
+        )
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'scheduled-automation',
+      label: '定时自动化',
+      status: 'not-detected',
+      count: 0,
+      summary: '尚未配置定时自动化。',
+      evidence: []
+    })
+  }
+
+  if (!botsSourceOk) {
+    workflowPatterns.push({
+      id: 'bot-roles',
+      label: 'Bot 角色工作流',
+      status: 'unknown',
+      count: 0,
+      summary: 'Bot 数据不可用，无法判断。',
+      evidence: []
+    })
+  } else if (bots.length > 0) {
+    const botAgents = unique(bots.map((bot) => bot.agent).filter(Boolean))
+    workflowPatterns.push({
+      id: 'bot-roles',
+      label: 'Bot 角色工作流',
+      status: 'detected',
+      count: bots.length,
+      summary: `配置 ${bots.length} 个 Bot（${pausedBots} 个暂停${botAgents.length > 0 ? `；agent：${botAgents.join('、')}` : ''}）。`,
+      evidence: bots
+        .slice(0, 4)
+        .map((bot) => `${bot.name}${bot.agent ? `（${bot.agent}）` : ''}`)
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'bot-roles',
+      label: 'Bot 角色工作流',
+      status: 'not-detected',
+      count: 0,
+      summary: '还没有配置 Orca Bot。',
+      evidence: []
+    })
+  }
+
+  if (!orchestrationSourceOk) {
+    workflowPatterns.push({
+      id: 'builtin-orchestration',
+      label: 'Orca 内置编排',
+      status: 'unknown',
+      count: 0,
+      summary: '编排运行数据不可用，无法判断。',
+      evidence: []
+    })
+  } else if (realRuns.length > 0) {
+    const taskCount = realRuns.reduce((sum, run) => sum + run.tasks.length, 0)
+    const gateCount = realRuns.reduce((sum, run) => sum + run.gates.length, 0)
+    workflowPatterns.push({
+      id: 'builtin-orchestration',
+      label: 'Orca 内置编排',
+      status: 'detected',
+      count: realRuns.length,
+      summary: `Orca 内置编排 Run ${realRuns.length} 个：Task ${taskCount} 个、决策门 ${gateCount} 个，其中待处理决策门 ${pendingGates.length} 个、阻塞任务 ${stalledTasks.length} 个。`,
+      evidence: realRuns
+        .slice(0, 3)
+        .map((run) => `${run.objective}（${run.id}）`)
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'builtin-orchestration',
+      label: 'Orca 内置编排',
+      status: 'not-detected',
+      count: 0,
+      summary: '没有正在使用 Orca 内置编排 Run（legacy 状态不计）。',
+      evidence: []
+    })
+  }
+
+  if (!mailSourceOk) {
+    workflowPatterns.push({
+      id: 'handoff',
+      label: '交接 / 消息协作',
+      status: 'unknown',
+      count: 0,
+      summary: '编排邮箱数据不可用，无法判断。',
+      evidence: []
+    })
+  } else if (orchestrationMessages.length > 0) {
+    const typeCounts = new Map<string, number>()
+    for (const message of orchestrationMessages) {
+      const type = message.type || 'status'
+      typeCounts.set(type, (typeCounts.get(type) ?? 0) + 1)
+    }
+    const typeSummary = [...typeCounts.entries()]
+      .sort((left, right) => right[1] - left[1])
+      .map(([type, count]) => `${type} ${count}`)
+      .join('、')
+    workflowPatterns.push({
+      id: 'handoff',
+      label: '交接 / 消息协作',
+      status: 'detected',
+      count: orchestrationMessages.length,
+      summary: `当前编排邮箱有 ${orchestrationMessages.length} 条消息：${typeSummary}。`,
+      evidence: orchestrationMessages
+        .slice(0, 3)
+        .map((message) => `${message.type}${message.subject ? ` · ${message.subject}` : ''}`)
+    })
+  } else {
+    workflowPatterns.push({
+      id: 'handoff',
+      label: '交接 / 消息协作',
+      status: 'not-detected',
+      count: 0,
+      summary: '当前编排邮箱没有消息。',
+      evidence: []
+    })
+  }
 
   // ---- Rule deductions ---------------------------------------------------------------------
 
@@ -424,6 +806,26 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
           automationFailurePenalty(failedCount)
         )
       }
+    }
+  }
+
+  const workflowFindings: Deduction[] = []
+  if (workflowAvailable) {
+    if (pendingReady >= 3) {
+      addDeduction(
+        workflowFindings,
+        DEDUCTION_IDS.workflowQueueStalled,
+        `${features.length} 个技能流水线有 ${pendingReady} 个 ready-for-agent 票据待派发`,
+        Math.min(15, 4 + Math.ceil(pendingReady / 5))
+      )
+    }
+    if (orchestrationSourceOk && pendingGates.length + stalledTasks.length > 0) {
+      addDeduction(
+        workflowFindings,
+        DEDUCTION_IDS.workflowGatesPending,
+        `${pendingGates.length} 个决策门和 ${stalledTasks.length} 个阻塞任务待处理`,
+        Math.min(15, 5 + (pendingGates.length + stalledTasks.length) * 3)
+      )
     }
   }
 
@@ -505,9 +907,11 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
   const workspaceScore = workspaceAvailable ? scoreOf(workspaceFindings) : null
   const agentScore = agentsAvailable ? scoreOf(agentFindings) : null
+  const workflowScore = workflowAvailable ? scoreOf(workflowFindings) : null
   const automationScore = automationAvailable ? scoreOf(automationFindings) : null
   const infrastructureScore = infrastructureAvailable ? scoreOf(infrastructureFindings) : null
   const hygieneScore = hygieneAvailable ? scoreOf(hygieneFindings) : null
+  const detectedWorkflows = workflowPatterns.filter((pattern) => pattern.status === 'detected')
 
   const workspaceSummary = workspaceAvailable
     ? `非 main 工作区 ${nonMain.length} 个；活跃 agent 会话 ${activeAgents.length} 个，其中 ${activeMainSessions.length} 个落在 main；${duplicateGroups.length} 个工作区有并行活跃会话。`
@@ -515,6 +919,9 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const agentSummary = agentsAvailable
     ? `${activeAgents.length} 个活跃会话（${workingAgents.length} 工作中 / ${waitingAgents.length} 等待 / ${blockedAgents.length} 阻塞），另有 ${historicalAgents.length} 个历史会话；使用 ${usedAgentTypes.length} 种 agent。`
     : '数据缺失，未评分；需要完整的 Agent 会话数据。'
+  const workflowSummary = workflowAvailable
+    ? `已识别 ${detectedWorkflows.length}/${workflowPatterns.length} 种工作流${detectedWorkflows.length > 0 ? `（${detectedWorkflows.map((pattern) => pattern.label).join('、')}）` : ''}；技能票据 ${featureIssues} 个，其中 ready-for-agent ${pendingReady} 个。`
+    : '数据缺失，未评分；需要完整的工作区、Agent 会话和工作流产物数据。'
   const automationFailuresSummary =
     failingEnabled.length === 0
       ? '最近没有失败'
@@ -547,6 +954,14 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       weight: WEIGHTS.agents,
       summary: agentSummary,
       findings: agentFindings
+    },
+    {
+      id: 'workflows',
+      label: '工作流编排',
+      score: workflowScore,
+      weight: WEIGHTS.workflows,
+      summary: workflowSummary,
+      findings: workflowFindings
     },
     {
       id: 'automations',
@@ -639,9 +1054,67 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (sourceOk('worktrees') && folderWorkspaces.length >= 3) {
       wins.push(`用 ${folderWorkspaces.length} 个 folder workspace 管理非 Git 工作流`)
     }
+    if (workflowAvailable && features.length > 0) {
+      wins.push(`用 ${features.length} 个 .scratch 技能流水线管理 ${featureIssues} 个票据`)
+    }
+    if (workflowAvailable && (reviews.length > 0 || reviewBots.length > 0)) {
+      wins.push(
+        `已形成独立评审闭环：${reviews.length} 个 .pstack-review 产物、${reviewBots.length} 个评审类 Bot`
+      )
+    }
+    if (botsSourceOk && bots.length > 0) {
+      wins.push(`配置了 ${bots.length} 个 Bot 角色`)
+    }
+    if (orchestrationSourceOk && realRuns.length > 0) {
+      wins.push(`使用 Orca 内置编排：${realRuns.length} 个 Run`)
+    }
   }
 
   const recommendations: Recommendation[] = []
+
+  if (workflowAvailable) {
+    if (pendingReady >= 3) {
+      const topFeatures = [...features]
+        .filter((feature) => feature.readyForAgent > 0)
+        .sort((left, right) => right.readyForAgent - left.readyForAgent)
+        .slice(0, 3)
+      recommendations.push({
+        id: DEDUCTION_IDS.workflowQueueStalled,
+        severity: pendingReady >= 20 ? 'high' : 'medium',
+        dimension: 'workflows',
+        title: '派发或分诊技能流水线中待处理的票据',
+        detail: `技能流水线中有 ${pendingReady} 个 ready-for-agent 票据尚未推进（${topFeatures
+          .map(
+            (feature) =>
+              `${feature.feature}（${feature.repo || feature.workspace}）${feature.readyForAgent} 个`
+          )
+          .join('、')}）。`,
+        action:
+          '用 Orca agent/worktree 把 ready-for-agent 票据派发出去；不再做的先改状态或分诊到 ready-for-human，避免待办队列一直堆积。',
+        points: pointsFor('workflows', workflowFindings, [DEDUCTION_IDS.workflowQueueStalled])
+      })
+    }
+    if (orchestrationSourceOk && pendingGates.length + stalledTasks.length > 0) {
+      const examples = [
+        ...pendingGates
+          .slice(0, 2)
+          .map(({ run, gate }) => `「${run.objective}」决策门：${gate.question}`),
+        ...stalledTasks
+          .slice(0, 2)
+          .map(({ run, task }) => `「${run.objective}」任务：${task.title}（${task.status}）`)
+      ]
+      recommendations.push({
+        id: DEDUCTION_IDS.workflowGatesPending,
+        severity: pendingGates.length + stalledTasks.length >= 3 ? 'high' : 'medium',
+        dimension: 'workflows',
+        title: '处理 Orca 编排中等待决策或阻塞的任务',
+        detail: `当前有 ${pendingGates.length} 个待处理决策门、${stalledTasks.length} 个阻塞任务（${examples.join('；')}）。`,
+        action:
+          '打开对应编排 Run，用 orca orchestration gate-list --run <id> / task-list --run <id> 查看并处理阻塞项，或恢复对应 worker。',
+        points: pointsFor('workflows', workflowFindings, [DEDUCTION_IDS.workflowGatesPending])
+      })
+    }
+  }
 
   if (automationAvailable) {
     for (const automation of failingEnabled) {
@@ -930,6 +1403,17 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     {
       label: '插件 / MCP',
       value: `${metricValue('plugins', `${plugins.length} 个插件`)} / ${metricValue('mcp', `${mcp.length} 个 MCP`)}`
+    },
+    {
+      label: '工作流画像',
+      value: metricValue('artifacts', `${detectedWorkflows.length}/${workflowPatterns.length} 种已识别`)
+    },
+    {
+      label: '技能票据',
+      value: metricValue(
+        'artifacts',
+        `${features.length} 个特性 / ${featureIssues} 个票据（待派发 ${pendingReady}）`
+      )
     }
   ]
 
@@ -950,8 +1434,9 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     confidence,
     headline,
     dimensions,
-    recommendations: recommendations.slice(0, 10),
-    wins: wins.slice(0, 4),
+    workflows: workflowPatterns,
+    recommendations: recommendations.slice(0, 12),
+    wins: wins.slice(0, 6),
     metrics,
     warnings,
     coverage

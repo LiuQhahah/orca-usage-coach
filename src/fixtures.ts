@@ -225,6 +225,82 @@ export function sampleSnapshot(): UsageSnapshot {
         enabledWorkspaceCount: 0
       }
     ],
+    bots: [
+      {
+        id: 'bot-review',
+        name: 'Pull request review',
+        agent: 'pi',
+        paused: false,
+        specialty: 'Reviews pull requests and lists risky changes.',
+        chatCount: 1
+      },
+      {
+        id: 'bot-spec',
+        name: 'Spec drafting',
+        agent: 'pi',
+        paused: false,
+        specialty: 'Turns a discussion into a short spec.',
+        chatCount: 1
+      }
+    ],
+    orchestration: {
+      runs: [
+        {
+          id: 'run-1',
+          objective: 'Ship release',
+          legacy: false,
+          tasks: [
+            { id: 't-1', title: 'Build', status: 'done' },
+            { id: 't-2', title: 'Verify', status: 'blocked' }
+          ],
+          gates: [{ id: 'g-1', question: 'Approve deploy?', status: 'pending' }]
+        }
+      ],
+      messages: [
+        {
+          id: 'm-1',
+          type: 'handoff',
+          from: 'coordinator',
+          to: 'worker',
+          subject: 'Take over verification'
+        }
+      ]
+    },
+    artifacts: {
+      features: [
+        {
+          repo: 'metrics-db',
+          workspace: 'cedar',
+          feature: 'query-cache',
+          done: 2,
+          readyForAgent: 4,
+          readyForHuman: 1,
+          needsTriage: 0,
+          other: 0
+        },
+        {
+          repo: 'dashboard-web',
+          workspace: 'maple',
+          feature: 'chart-panel',
+          done: 1,
+          readyForAgent: 0,
+          readyForHuman: 0,
+          needsTriage: 2,
+          other: 0
+        }
+      ],
+      reviews: [
+        {
+          repo: 'metrics-db',
+          workspace: 'cedar',
+          kind: 'pstack-review',
+          files: 3,
+          finalReport: true
+        }
+      ],
+      scannedWorkspaces: 5,
+      unreadable: 0
+    },
     coverage: [
       { id: 'worktrees', label: '工作区', status: 'ok', detail: '' },
       { id: 'agents', label: 'Agent 会话', status: 'ok', detail: '' },
@@ -233,7 +309,11 @@ export function sampleSnapshot(): UsageSnapshot {
       { id: 'repos', label: '仓库', status: 'ok', detail: '' },
       { id: 'hosts', label: '主机', status: 'ok', detail: '' },
       { id: 'plugins', label: '插件', status: 'ok', detail: '' },
-      { id: 'mcp', label: 'MCP', status: 'ok', detail: '' }
+      { id: 'mcp', label: 'MCP', status: 'ok', detail: '' },
+      { id: 'bots', label: 'Bot', status: 'ok', detail: '' },
+      { id: 'orchestration', label: '编排运行', status: 'ok', detail: '' },
+      { id: 'orchestration-mail', label: '编排消息', status: 'ok', detail: '' },
+      { id: 'artifacts', label: '工作流产物', status: 'ok', detail: '' }
     ],
     warnings: []
   }
