@@ -43,9 +43,9 @@ const SEVERITY_ORDER: Record<Severity, number> = {
   medium: 2,
   low: 3
 }
-const RESOLVED_GATE_PATTERN = /resolved|approved|denied|completed|closed|cancel/i
-const STALLED_TASK_PATTERN = /block|fail|stuck/i
-const CANCELLED_TASK_PATTERN = /cancel/i
+const RESOLVED_GATE_PATTERN = /\b(?:resolved|approved|denied|completed|closed|cancel(?:led|ed)?)\b/i
+const STALLED_TASK_PATTERN = /\b(?:block\w*|fail\w*|stuck)\b/i
+const CANCELLED_TASK_PATTERN = /\bcancel(?:led|ed)?\b/i
 const RECENT_AUTOMATION_RUNS = 6
 
 const DOCS = {
@@ -175,6 +175,10 @@ function criterion(
   return { ...spec, status, earned, evidence }
 }
 
+function applicablePoints(criteria: Criterion[]): number {
+  return criteria.reduce((sum, item) => sum + (item.status === 'not-applicable' ? 0 : item.points), 0)
+}
+
 function makeDimension(
   id: DimensionId,
   label: string,
@@ -186,10 +190,9 @@ function makeDimension(
   if (!available) {
     return { id, label, score: null, weight: WEIGHTS[id], summary, docs, criteria }
   }
-  const applicable = criteria.filter((item) => item.status !== 'not-applicable')
-  const total = applicable.reduce((sum, item) => sum + item.points, 0)
-  const earned = applicable.reduce((sum, item) => sum + item.earned, 0)
-  const score = total === 0 ? 0 : clampScore((earned / total) * 100)
+  const total = applicablePoints(criteria)
+  const earned = criteria.reduce((sum, item) => sum + item.earned, 0)
+  const score = total === 0 ? 0 : clampScore((earned * 100) / total)
   return { id, label, score, weight: WEIGHTS[id], summary, docs, criteria }
 }
 
@@ -203,12 +206,13 @@ function scoredRecommendation(
   if (!target || target.score === null) return null
   if (item.status === 'not-applicable' || item.earned >= item.points) return null
   const lost = round1(item.points - item.earned)
-  if (lost <= 0) return null
+  const total = applicablePoints(target.criteria)
+  if (lost <= 0 || total === 0) return null
   const totalAvailable = dimensions.every((entry) => entry.score !== null)
   return {
     ...fields,
     dimension,
-    points: totalAvailable ? round1((lost * WEIGHTS[dimension]) / 100) : null,
+    points: totalAvailable ? round1((lost * target.weight) / total) : null,
     doc: item.doc
   }
 }
@@ -260,10 +264,10 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     agent,
     worktree: resolveAgentWorktree(agent, worktreeIndex)
   }))
-  const activeUnresolved = activePairs.filter((pair) => pair.worktree === undefined)
   const activeResolved = activePairs.flatMap((pair) =>
     pair.worktree ? [{ agent: pair.agent, worktree: pair.worktree }] : []
   )
+  const activeUnresolvedCount = activeAgents.length - activeResolved.length
   const recentAgents = agents.filter((agent) => isRecentAgent(agent, now))
   const recentPairs = recentAgents.map((agent) => ({
     agent,
@@ -273,10 +277,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     pair.worktree ? [{ agent: pair.agent, worktree: pair.worktree }] : []
   )
   const recentUnresolvedCount = recentAgents.length - recentResolved.length
-  const recentNonMainPairs = recentResolved.filter((pair) => !pair.worktree.isMain)
-  const recentMainPairs = recentResolved.filter((pair) => pair.worktree.isMain)
+  const recentGitPairs = recentResolved.filter((pair) => pair.worktree.kind === 'git')
+  const recentNonMainPairs = recentGitPairs.filter((pair) => !pair.worktree.isMain)
+  const recentMainPairs = recentGitPairs.filter((pair) => pair.worktree.isMain)
   const recentMainWorkspaces = unique(recentMainPairs.map((pair) => pair.worktree.name))
-  const recentWorktreeKeys = new Set(recentResolved.map((pair) => worktreeKey(pair.worktree)))
+  const recentNonGitCount = recentResolved.length - recentGitPairs.length
+  const recentWorktreeKeys = new Set(recentGitPairs.map((pair) => worktreeKey(pair.worktree)))
 
   const sessionsByWorktree = new Map<string, AgentSession[]>()
   for (const pair of activeResolved) {
@@ -295,9 +301,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     .filter((group) => group.count > 1)
     .sort((left, right) => right.count - left.count)
   const duplicateWorkingGroups = duplicateGroups.filter((group) => group.working > 1)
-  const blockedAgents = activeResolved
-    .filter((pair) => pair.agent.state.toLowerCase() === 'blocked')
-    .map((pair) => pair.agent)
+  const blockedAgents = activeAgents.filter((agent) => agent.state.toLowerCase() === 'blocked')
   const waitingAgents = activeAgents.filter((agent) => agent.state.toLowerCase() === 'waiting')
 
   const nonArchived = worktrees.filter((worktree) => !worktree.isArchived)
@@ -356,6 +360,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   )
 
   const recentDistinctWorktrees = recentWorktreeKeys.size
+  const automationRunsAvailable = sourceOk('automations') && sourceOk('automation-runs')
   const enabledAutomations = automations.filter((automation) => automation.enabled)
   const failingEnabled = enabledAutomations.filter(
     (automation) => automation.runsAvailable && failedRunsOf(recentRunsOf(automation.runs)) > 0
@@ -389,11 +394,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     )
   )
 
-  const baseAgentsOk =
-    hasAnyUsage &&
-    sourceOk('worktrees') &&
-    sourceOk('agents') &&
-    activeUnresolved.length === 0
+  const baseAgentsOk = hasAnyUsage && sourceOk('worktrees') && sourceOk('agents')
   const isolationAvailable = baseAgentsOk
   const supervisionAvailable = baseAgentsOk && sourceOk('agent-hooks')
   const deliveryAvailable = hasAnyUsage && sourceOk('worktrees')
@@ -405,14 +406,14 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const isolationNonMain = criterion(
     {
       id: 'isolation-non-main',
-      label: '最近 Agent 会话运行在非 main worktree',
+      label: '最近 Agent 会话运行在非 main Git worktree',
       points: 60,
       doc: DOCS.worktrees
     },
     ratioOf(recentNonMainPairs.length, recentAgents.length),
     recentAgents.length === 0
       ? `最近 ${RECENT_DAYS} 天没有 Agent 会话。`
-      : `最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个会话中 ${recentNonMainPairs.length} 个在非 main worktree${recentMainPairs.length > 0 ? `；落在 main：${recentMainWorkspaces.join('、')}` : ''}${recentUnresolvedCount > 0 ? `；${recentUnresolvedCount} 个无法定位工作区（按未满足计）` : ''}。`
+      : `最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个会话中 ${recentNonMainPairs.length} 个在非 main Git worktree${recentMainPairs.length > 0 ? `；落在 main：${recentMainWorkspaces.join('、')}` : ''}${recentNonGitCount > 0 ? `；${recentNonGitCount} 个在非 Git 工作区` : ''}${recentUnresolvedCount > 0 ? `；${recentUnresolvedCount} 个无法定位工作区（按未满足计）` : ''}。`
   )
   const isolationOneSession = criterion(
     {
@@ -423,7 +424,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     },
     ratioOf(sessionsByWorktree.size - duplicateGroups.length, sessionsByWorktree.size),
     sessionsByWorktree.size === 0
-      ? '当前没有活跃 Agent 会话。'
+      ? '当前没有可定位到工作区的活跃 Agent 会话。'
       : `${sessionsByWorktree.size} 个有活跃会话的工作区中 ${duplicateGroups.length} 个存在多个活跃会话${duplicateGroups.length > 0 ? `（${duplicateGroups.map((group) => `${group.workspace}×${group.count}`).join('、')}）` : ''}。`
   )
   const supervisionHooks = criterion(
@@ -445,33 +446,31 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       points: 30,
       doc: DOCS.agentsSessions
     },
-    ratioOf(activeResolved.length - blockedAgents.length, activeResolved.length),
-    activeResolved.length === 0
+    ratioOf(activeAgents.length - blockedAgents.length, activeAgents.length),
+    activeAgents.length === 0
       ? '当前没有活跃 Agent 会话。'
-      : `${activeResolved.length} 个活跃会话中 ${blockedAgents.length} 个 blocked${blockedAgents.length > 0 ? `（${blockedAgents.map((agent) => `${agent.workspace}（${agent.agent}）`).join('、')}）` : ''}。`
+      : `${activeAgents.length} 个活跃会话中 ${blockedAgents.length} 个 blocked${blockedAgents.length > 0 ? `（${blockedAgents.map((agent) => `${agent.workspace}（${agent.agent}）`).join('、')}）` : ''}。`
   )
   const multiRatio =
     recentDistinctWorktrees >= 2
       ? 1
-      : recentResolved.length >= 2
+      : recentGitPairs.length >= 2
         ? 0.5
         : 0
   const supervisionMultiAgent = criterion(
     {
       id: 'supervision-multi-agent',
-      label: '最近窗口内跨工作区使用多个 Agent 会话',
+      label: '最近窗口内跨 Git worktree 使用多个 Agent 会话',
       points: 30,
       doc: DOCS.firstSession
     },
     multiRatio,
-    recentResolved.length === 0
-      ? `最近 ${RECENT_DAYS} 天没有可定位的 Agent 会话。`
-      : `最近 ${RECENT_DAYS} 天 ${recentResolved.length} 个可定位会话覆盖 ${recentDistinctWorktrees} 个工作区${recentUnresolvedCount > 0 ? `；另有 ${recentUnresolvedCount} 个无法定位` : ''}。`
+    `最近 ${RECENT_DAYS} 天 ${recentGitPairs.length} 个会话覆盖 ${recentDistinctWorktrees} 个 Git worktree${recentUnresolvedCount > 0 ? `；另有 ${recentUnresolvedCount} 个无法定位` : ''}。`
   )
   const deliveryLinked = criterion(
     {
       id: 'delivery-linked-context',
-      label: '最近活跃 Git worktree 已关联 PR / issue 上下文',
+      label: '最近活跃非 main Git worktree 已关联 PR / issue 上下文',
       points: 50,
       doc: DOCS.hostedReviews
     },
@@ -483,7 +482,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
   const deliveryStage = criterion(
     {
       id: 'delivery-stage-signal',
-      label: '最近活跃 Git worktree 有评审或交付阶段信号',
+      label: '最近活跃非 main Git worktree 有评审或交付阶段信号',
       points: 50,
       doc: DOCS.lifecycle
     },
@@ -570,7 +569,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       'isolation',
       '工作区隔离',
       isolationAvailable
-        ? `最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个会话中 ${recentNonMainPairs.length} 个在非 main worktree${recentUnresolvedCount > 0 ? `、${recentUnresolvedCount} 个无法定位` : ''}；${duplicateGroups.length} 个工作区同时有多个活跃会话。`
+        ? `最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个会话中 ${recentNonMainPairs.length} 个在非 main Git worktree${recentUnresolvedCount > 0 ? `、${recentUnresolvedCount} 个无法定位` : ''}；${duplicateGroups.length} 个工作区同时有多个活跃会话。`
         : '数据缺失，未评分；需要完整的工作区和 Agent 会话数据。',
       [DOCS.worktrees, DOCS.firstSession, DOCS.parallelAgents],
       [isolationNonMain, isolationOneSession],
@@ -580,7 +579,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       'supervision',
       'Agent 监督',
       supervisionAvailable
-        ? `在用 Agent ${usedAgentTypes.length} 种，${hookCoveredAgents.length} 种已覆盖 status hooks；活跃会话 ${activeResolved.length} 个（blocked ${blockedAgents.length}、waiting ${waitingAgents.length}）；最近 ${RECENT_DAYS} 天会话覆盖 ${recentDistinctWorktrees} 个工作区。`
+        ? `在用 Agent ${usedAgentTypes.length} 种，${hookCoveredAgents.length} 种已覆盖 status hooks；活跃会话 ${activeAgents.length} 个（blocked ${blockedAgents.length}、waiting ${waitingAgents.length}）；最近 ${RECENT_DAYS} 天会话覆盖 ${recentDistinctWorktrees} 个 Git worktree。`
         : '数据缺失，未评分；需要完整的工作区、Agent 会话和 Agent hooks 数据。',
       [DOCS.agentsSessions, DOCS.hooksMemory, DOCS.firstSession],
       [supervisionHooks, supervisionBlocked, supervisionMultiAgent],
@@ -673,19 +672,19 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       recentAgents.length > 0 &&
       recentNonMainPairs.length === recentAgents.length
     ) {
-      wins.push(`最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个 Agent 会话都在非 main worktree`)
+      wins.push(`最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个 Agent 会话都在非 main Git worktree`)
     }
     if (isolationAvailable && sessionsByWorktree.size > 0 && duplicateGroups.length === 0) {
-      wins.push('活跃 Agent 会话按工作区隔离，没有同一工作区的并行会话')
+      wins.push('可定位到工作区的活跃 Agent 会话没有在同一工作区并行')
     }
     if (supervisionAvailable && usedAgentTypes.length > 0 && hookMissingAgents.length === 0) {
       wins.push(`Agent status hooks 已覆盖在用 Agent：${usedAgentTypes.join('、')}`)
     }
     if (supervisionAvailable && recentDistinctWorktrees >= 2) {
-      wins.push(`最近 ${RECENT_DAYS} 天跨 ${recentDistinctWorktrees} 个工作区使用了 Agent 会话`)
+      wins.push(`最近 ${RECENT_DAYS} 天跨 ${recentDistinctWorktrees} 个 Git worktree 使用了 Agent 会话`)
     }
     if (deliveryAvailable && recentGitWithLink > 0) {
-      wins.push(`已为 ${recentGitWithLink}/${recentGit.length} 个最近活跃 Git worktree 挂接 PR/issue 上下文`)
+      wins.push(`已为 ${recentGitWithLink}/${recentGit.length} 个最近活跃非 main Git worktree 挂接 PR/issue 上下文`)
     }
     if (setupAvailable && setupRelevant > 0) {
       wins.push(`${setupRelevant}/${relevantRepos.length} 个活跃 Git 仓库配置了 setup hook`)
@@ -693,7 +692,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     if (hygieneAvailable && recentCommented > 0) {
       wins.push(`${recentCommented} 个最近活跃非 main 工作区有 comment checkpoint`)
     }
-    if (sourceOk('automations') && enabledAutomations.length > 0 && failingEnabled.length === 0) {
+    if (automationRunsAvailable && enabledAutomations.length > 0 && failingEnabled.length === 0) {
       wins.push(`已启用 ${enabledAutomations.length} 个定时自动化，最近没有失败`)
     }
     if (sourceOk('mcp') && activeMcp.length > 0) {
@@ -707,11 +706,12 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     scoredRecommendation(dimensions, 'isolation', isolationNonMain, {
       id: 'main-worktree-agents',
       severity: recentMainPairs.length > Math.max(1, recentResolved.length / 2) ? 'high' : 'medium',
-      title: '把 Agent 会话移出 main worktree',
-      detail:
-        recentAgents.length === 0
-          ? '最近窗口内没有 Agent 会话；先在独立 worktree 中启动 Agent。'
-          : `最近 ${RECENT_DAYS} 天 ${recentAgents.length} 个会话中 ${recentMainPairs.length} 个运行在 main worktree${recentMainPairs.length > 0 ? `（${recentMainWorkspaces.join('、')}）` : ''}${recentUnresolvedCount > 0 ? `，另有 ${recentUnresolvedCount} 个无法定位工作区` : ''}；如果这些会话会写文件，未提交改动容易混入主分支。`,
+      title: recentMainPairs.length > 0
+        ? '把 Agent 会话移出 main worktree'
+        : '在非 main Git worktree 中运行 Agent 会话',
+      detail: isolationNonMain.evidence + (recentMainPairs.length > 0
+        ? '在 main worktree 写文件时，未提交改动容易混入主分支。'
+        : ''),
       action:
         '执行 orca worktree create --repo <repo> --name <name> 创建独立 worktree，再把 Agent 会话放到独立 worktree；无法定位的会话请确认其 worktreeId 与工作区名称。'
     }),
@@ -742,7 +742,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       id: 'multi-agent-workflow',
       severity: 'low',
       title: '在独立 worktree 中并行使用多个 Agent 会话',
-      detail: `最近 ${RECENT_DAYS} 天只有 ${recentResolved.length} 个可定位 Agent 会话，覆盖 ${recentDistinctWorktrees} 个工作区。官方核心流程把同一任务交给多个独立 worktree 中的 Agent 并行尝试。`,
+      detail: `${supervisionMultiAgent.evidence}官方核心流程把同一任务交给多个独立 worktree 中的 Agent 并行尝试。`,
       action:
         '参考官方 3-agent 流程：为同一任务创建多个 worktree，在每个 worktree 启动 Agent，再比较结果、review diff 并交付。'
     }),
@@ -813,7 +813,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
 
   const optionalRecommendations: Recommendation[] = []
   if (hasAnyUsage) {
-    if (sourceOk('automations') && sourceOk('automation-runs')) {
+    if (automationRunsAvailable) {
       for (const automation of failingEnabled) {
         const recentRuns = recentRunsOf(automation.runs)
         const failed = recentRuns.filter((run) => isFailed(run))
@@ -901,7 +901,7 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
       'automations',
       '定时自动化',
       DOCS.automations,
-      sourceOk('automations') && sourceOk('automation-runs'),
+      automationRunsAvailable,
       automations.length === 0,
       '尚未配置定时自动化（可选能力，不计分）。',
       {
@@ -1006,14 +1006,14 @@ export function analyzeUsage(snapshot: UsageSnapshot): UsageReport {
     },
     {
       label: '可选能力',
-      value: `${automations.length} 自动化 / ${mcp.length} MCP / ${bots.length} Bot`
+      value: `${sourceOk('automations') ? automations.length : '数据不可用'} 自动化 / ${sourceOk('mcp') ? mcp.length : '数据不可用'} MCP / ${sourceOk('bots') ? bots.length : '数据不可用'} Bot`
     }
   ]
 
   const warnings = [...snapshot.warnings]
-  if (activeUnresolved.length > 0) {
+  if (activeUnresolvedCount > 0) {
     warnings.push(
-      `${activeUnresolved.length} 个活跃 agent 会话无法匹配到工作区，工作区相关评分暂停。`
+      `${activeUnresolvedCount} 个活跃 Agent 会话无法匹配到工作区；其中最近窗口内的会话在非 main Git worktree 隔离标准中按未满足计。`
     )
   }
   if (!hasAnyUsage) warnings.push('没有读取到可评估的 Orca 工作区或 Agent 使用数据。')

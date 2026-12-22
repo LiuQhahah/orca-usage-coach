@@ -38,11 +38,11 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.3.0 --json
 
 | 维度 | 权重 | 标准 | 官方依据 |
 | --- | --- | --- | --- |
-| 工作区隔离 | 25% | 最近 Agent 会话运行在非 main worktree；同一工作区不并行多个活跃会话 | [Worktrees](https://orca.dev/docs/model/worktrees)、[Your first 3-agent session](https://orca.dev/docs/first-session)、[Race three agents](https://orca.dev/docs/recipes/parallel-agents) |
-| Agent 监督 | 15% | Agent status hooks 已启用并覆盖在用 Agent；没有 blocked 的活跃会话；最近窗口跨工作区使用多个会话 | [Agents & sessions](https://orca.dev/docs/model/agents-sessions)、[Agent hooks & memory](https://orca.dev/docs/agents/hooks-memory)、[Your first 3-agent session](https://orca.dev/docs/first-session) |
-| 评审与交付 | 20% | 最近活跃 Git worktree 有关联 PR/issue 上下文，以及 PR/MR 或 `in-review`/`completed` 阶段信号 | [Hosted reviews](https://orca.dev/docs/review/github)、[Diff viewer](https://orca.dev/docs/review/diff-viewer)、[Annotate AI Diff](https://orca.dev/docs/review/annotate-ai-diff)、[Commit & push](https://orca.dev/docs/review/commit-push)、[Worktree lifecycle](https://orca.dev/docs/model/worktrees#per-feature-lifecycle) |
+| 工作区隔离 | 25% | 最近 Agent 会话运行在非 main Git worktree；同一工作区不并行多个活跃会话 | [Worktrees](https://orca.dev/docs/model/worktrees)、[Your first 3-agent session](https://orca.dev/docs/first-session)、[Race three agents](https://orca.dev/docs/recipes/parallel-agents) |
+| Agent 监督 | 15% | Agent status hooks 已启用并覆盖在用 Agent；没有 blocked 的活跃会话；最近窗口跨 Git worktree 使用多个会话 | [Agents & sessions](https://orca.dev/docs/model/agents-sessions)、[Agent hooks & memory](https://orca.dev/docs/agents/hooks-memory)、[Your first 3-agent session](https://orca.dev/docs/first-session) |
+| 评审与交付 | 20% | 最近活跃的非 main Git worktree 有关联 PR/issue 上下文，以及 PR/MR 或 `in-review`/`completed` 阶段信号 | [Hosted reviews](https://orca.dev/docs/review/github)、[Diff viewer](https://orca.dev/docs/review/diff-viewer)、[Annotate AI Diff](https://orca.dev/docs/review/annotate-ai-diff)、[Commit & push](https://orca.dev/docs/review/commit-push)、[Worktree lifecycle](https://orca.dev/docs/model/worktrees#per-feature-lifecycle) |
 | 可复现配置 | 15% | 活跃 Git 仓库配置 setup hook、共享目录或 `.worktreeinclude`、archive hook | [orca.yaml & .worktreeinclude](https://orca.dev/docs/model/orca-yaml)、[Shared directories & gitignored files](https://orca.dev/docs/model/worktrees#shared-directories--gitignored-files)、[Worktree setup hooks](https://orca.dev/docs/agents/hooks-memory#worktree-setup-hooks) |
-| 检查点与清理 | 25% | 最近活跃非 main 工作区有 comment checkpoint；没有超过 7 天无活动且无活跃 Agent 的非 main 工作区；没有 inactive 遗留工作区 | [Worktree checkpoints](https://orca.dev/docs/cli/worktree-checkpoints)、[Hygiene](https://orca.dev/docs/recipes/jump-worktrees#hygiene)、[Automatic workspace cleanup](https://orca.dev/docs/model/worktrees#automatic-workspace-cleanup) |
+| 检查点与清理 | 25% | 最近活跃非 main worktree 或文件夹工作区有 comment checkpoint；没有超过 7 天无活动且无活跃 Agent 的非 main worktree 或文件夹工作区；没有 inactive 遗留工作区 | [Worktree checkpoints](https://orca.dev/docs/cli/worktree-checkpoints)、[Hygiene](https://orca.dev/docs/recipes/jump-worktrees#hygiene)、[Automatic workspace cleanup](https://orca.dev/docs/model/worktrees#automatic-workspace-cleanup) |
 
 实践类标准使用 **14 天窗口**；清理类标准检查全部未归档的非 main 工作区。官方文档把核心流程定义为 **add → worktree → agent → watch → diff → ship**，并把可选/实验能力单独描述。可选能力（定时自动化、MCP、Bot、Orchestration、远程主机、插件）放在不计分的信息块里展示，不会改变分数。`.scratch/`、`.pstack-review/` 等第三方约定不属于评分基准。
 
@@ -52,7 +52,7 @@ orca plugin install LiuQhahah/orca-usage-coach@v0.3.0 --json
 - 维度分数为 `round(100 × 已得分 / 适用标准总分)`，总分是五个维度的加权和。缺失文档推荐的做法记 0 分；逻辑上不适用的标准（例如没有活跃会话时的“无 blocked 会话”）不计入分母。有 Orca 使用数据但某维度所有标准都不适用时，该维度记 0 分。
 - **评审与交付是元数据代理。** 插件只读取 linked PR/issue/Linear/GitLab 元数据和 workspace 阶段状态；它无法观察你是否打开过 diff、是否留过行内批注或是否 commit，也不会声称发生过逐行审查。
 - 必要数据源失败或不完整（CLI 输出缺失、结果截断、主机未覆盖、Agent hooks 状态读取失败）时，受影响维度不评分；只要有维度未评分，总分就暂不给出（`NA`），该维度的建议也被抑制。可选能力的数据源缺失只会把对应能力标为不可用，并把置信度降为 `partial`，不会扣总分。
-- 完全没有可评估的 Orca 工作区或 Agent 会话时标记为 `insufficient`，而不是给低分。旧 schema 的缓存报告会重新扫描。
+- 完全没有可评估的 Orca 工作区或 Agent 会话时标记为 `insufficient`，而不是给低分。缓存报告使用旧 schema，或维度、标准、可选能力不完整时，插件会重新扫描。
 - 计分维度的建议会给出预计可改善的综合分；总分暂不给出时，预计改善分也显示为 `null` 而不估算。可选能力只给 0 分的提示建议；已启用自动化失败、MCP 闲置、远程主机未连接和编排停滞会出现在建议或能力信息块里，不改变分数。
 
 ## 开发

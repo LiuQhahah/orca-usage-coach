@@ -25,7 +25,7 @@ function indentOf(line: string): number {
   return width
 }
 
-function stripComment(raw: string): string {
+function* unquotedIndices(raw: string): Generator<number> {
   let quote: '"' | "'" | null = null
   for (let index = 0; index < raw.length; index += 1) {
     const char = raw[index]
@@ -43,11 +43,39 @@ function stripComment(raw: string): string {
       quote = char
       continue
     }
-    if (char === '#' && (index === 0 || /\s/.test(raw[index - 1]))) {
+    yield index
+  }
+}
+
+function stripComment(raw: string): string {
+  for (const index of unquotedIndices(raw)) {
+    if (raw[index] === '#' && (index === 0 || /\s/.test(raw[index - 1]))) {
       return raw.slice(0, index)
     }
   }
   return raw
+}
+
+function flowEntries(raw: string): string[] {
+  const entries: string[] = []
+  let start = 0
+  let depth = 0
+  for (const index of unquotedIndices(raw)) {
+    const char = raw[index]
+    if (char === '[' || char === '{') depth += 1
+    else if (char === ']' || char === '}') depth -= 1
+    else if (char === ',' && depth === 0) {
+      entries.push(raw.slice(start, index).trim())
+      start = index + 1
+    }
+  }
+  entries.push(raw.slice(start).trim())
+  return entries
+}
+
+function mappingEntry(raw: string): { key: string; value: string } | null {
+  const match = /^(\w+|"\w+"|'\w+')\s*:(.*)$/.exec(raw.trimStart())
+  return match ? { key: scalarValue(match[1]), value: match[2] } : null
 }
 
 function scalarValue(raw: string): string {
@@ -75,10 +103,7 @@ function isBlockMarker(raw: string): boolean {
 function inlineList(raw: string): string[] {
   const value = stripComment(raw).trim()
   if (!value.startsWith('[') || !value.endsWith(']')) return []
-  const inner = value.slice(1, -1).trim()
-  if (inner === '') return []
-  return inner
-    .split(',')
+  return flowEntries(value.slice(1, -1))
     .map((item) => scalarValue(item))
     .filter((item) => item !== '')
 }
@@ -116,15 +141,12 @@ function parseScripts(
       index += 1
       continue
     }
-    const match = /^(setup|archive|"setup"|"archive"|'setup'|'archive')\s*:(.*)$/.exec(
-      child.trimStart()
-    )
-    if (!match) {
+    const entry = mappingEntry(child)
+    if (!entry || (entry.key !== 'setup' && entry.key !== 'archive')) {
       index += 1
       continue
     }
-    const key = match[1].replace(/['"]/g, '') as 'setup' | 'archive'
-    const rawValue = match[2]
+    const { key, value: rawValue } = entry
     if (isBlockMarker(rawValue)) {
       const block = readBlock(lines, index + 1, childIndent)
       const nonBlank = block.lines.filter((item) => item.trim() !== '')
@@ -159,8 +181,7 @@ function collectListItems(
       index += 1
       continue
     }
-    if (indentOf(line) <= parentIndent) break
-    if (!trimmed.startsWith('-')) break
+    if (indentOf(line) < parentIndent || !/^-(?:\s|$)/.test(trimmed)) break
     const value = scalarValue(trimmed.slice(1))
     if (value !== '') values.push(value)
     index += 1
@@ -179,11 +200,33 @@ export function parseOrcaYamlConfig(content: string): Omit<RepoConfig, 'includeP
       index += 1
       continue
     }
-    if (/^\s*scripts\s*:\s*(?:#.*)?$/.test(line)) {
-      index = parseScripts(lines, index + 1, 0, config)
+    const root = mappingEntry(line)
+    if (!root || (root.key !== 'scripts' && root.key !== 'worktree')) {
+      index += 1
       continue
     }
-    if (/^\s*worktree\s*:\s*(?:#.*)?$/.test(line)) {
+    const value = stripComment(root.value).trim()
+    if (value.startsWith('{') && value.endsWith('}')) {
+      for (const raw of flowEntries(value.slice(1, -1))) {
+        const entry = mappingEntry(raw)
+        if (!entry) continue
+        if (root.key === 'scripts' && (entry.key === 'setup' || entry.key === 'archive')) {
+          const script = scalarValue(entry.value)
+          if (script !== '') config[entry.key] = script
+        } else if (root.key === 'worktree' && entry.key === 'sharedDirectories') {
+          config.sharedDirectories.push(...inlineList(entry.value))
+        }
+      }
+      index += 1
+      continue
+    }
+    if (value !== '') {
+      index += 1
+      continue
+    }
+    if (root.key === 'scripts') {
+      index = parseScripts(lines, index + 1, 0, config)
+    } else {
       let childIndent = -1
       index += 1
       while (index < lines.length) {
@@ -199,14 +242,12 @@ export function parseOrcaYamlConfig(content: string): Omit<RepoConfig, 'includeP
           index += 1
           continue
         }
-        const match = /^(?:sharedDirectories|"sharedDirectories"|'sharedDirectories')\s*:(.*)$/.exec(
-          child.trimStart()
-        )
-        if (!match) {
+        const entry = mappingEntry(child)
+        if (entry?.key !== 'sharedDirectories') {
           index += 1
           continue
         }
-        const raw = match[1]
+        const raw = entry.value
         if (stripComment(raw).trim().startsWith('[')) {
           config.sharedDirectories.push(...inlineList(raw))
           index += 1
@@ -216,9 +257,7 @@ export function parseOrcaYamlConfig(content: string): Omit<RepoConfig, 'includeP
         config.sharedDirectories.push(...parsed.values)
         index = parsed.next
       }
-      continue
     }
-    index += 1
   }
   return {
     setup: config.setup,
@@ -255,8 +294,9 @@ export function parseWorktreeInclude(content: string): string[] {
 function readText(path: string): string | null {
   try {
     return readFileSync(path, 'utf8')
-  } catch {
-    return null
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null
+    throw new Error(`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 

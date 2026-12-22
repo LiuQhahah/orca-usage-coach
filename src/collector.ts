@@ -1,7 +1,6 @@
 // Reads Orca's own state through the CLI, one --json call per source. A source that fails or
 // returns an incomplete page is recorded in coverage instead of being treated as empty.
 import type {
-  AgentHooksInfo,
   AgentHookStatus,
   AgentSession,
   Automation,
@@ -109,44 +108,54 @@ function scalarText(value: unknown): string {
   return ''
 }
 
+function trimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function linkNumber(value: unknown): string {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : ''
+}
+
 function parseLinkValue(
   value: unknown,
   kind: WorktreeLinkKind,
   prefix: string
 ): WorktreeLink | null {
-  if (value === null || value === undefined || value === '') return null
-  const scalar = scalarText(value)
-  if (scalar !== '') return { kind, label: `${prefix} ${scalar}`, state: '' }
+  const scalar = trimmedString(value) || linkNumber(value)
+  if (scalar !== '') {
+    if (/^-?\d+$/.test(scalar) && Number(scalar) <= 0) return null
+    return { kind, label: `${prefix} ${scalar}`, state: '' }
+  }
   const item = record(value)
-  if (!item) return { kind, label: prefix, state: '' }
+  if (!item) return null
   const identifier =
-    scalarText(item.number) ||
+    linkNumber(item.number) ||
     scalarText(item.id) ||
     scalarText(item.key) ||
     scalarText(item.identifier)
-  const title = text(item, 'title') || text(item, 'subject')
-  const url = text(item, 'url') || text(item, 'href')
+  const title = trimmedString(item.title) || trimmedString(item.subject)
+  const url = trimmedString(item.url) || trimmedString(item.href)
+  const label = identifier ? `#${identifier}` : title || url
+  if (!label) return null
   const state = text(item, 'state') || text(item, 'status')
-  const label = identifier
-    ? `${prefix} #${identifier}`
-    : title
-      ? `${prefix} ${title}`
-      : url
-        ? `${prefix} ${url}`
-        : prefix
-  return { kind, label, state }
+  return { kind, label: `${prefix} ${label}`, state }
 }
 
 function inferLinkKind(item: Record<string, unknown>, url: string): WorktreeLinkKind {
-  const hint = `${text(item, 'kind')} ${text(item, 'type')} ${text(item, 'source')}`.toLowerCase()
+  const hint = [item.kind, item.type, item.source]
+    .map(trimmedString).join(' ').toLowerCase().split(/[^a-z0-9]+/)
   const lowerUrl = url.toLowerCase()
-  if (lowerUrl.includes('/pull/') || hint.includes('pull') || hint.includes('pr')) return 'pr'
-  if (lowerUrl.includes('/merge_requests/') || hint.includes('merge')) return 'gitlab-mr'
-  if (lowerUrl.includes('linear.app') || hint.includes('linear')) return 'linear'
-  if (lowerUrl.includes('/browse/') || hint.includes('jira')) return 'jira'
-  if (lowerUrl.includes('/issues/') || hint.includes('issue')) {
-    return hint.includes('gitlab') ? 'gitlab-issue' : 'issue'
-  }
+  if (lowerUrl.includes('/pull/')) return 'pr'
+  if (lowerUrl.includes('/merge_requests/')) return 'gitlab-mr'
+  if (lowerUrl.includes('linear.app')) return 'linear'
+  if (lowerUrl.includes('/browse/')) return 'jira'
+  if (lowerUrl.includes('/-/issues/')) return 'gitlab-issue'
+  if (lowerUrl.includes('/issues/')) return hint.includes('gitlab') ? 'gitlab-issue' : 'issue'
+  if (hint.includes('pull') || hint.includes('pr')) return 'pr'
+  if (hint.includes('merge') || (hint.includes('gitlab') && hint.includes('mr'))) return 'gitlab-mr'
+  if (hint.includes('linear')) return 'linear'
+  if (hint.includes('jira')) return 'jira'
+  if (hint.includes('issue')) return hint.includes('gitlab') ? 'gitlab-issue' : 'issue'
   return 'item'
 }
 
@@ -278,21 +287,11 @@ function parseEmbeddedAgent(
 function parseAgentHookStatus(value: unknown): AgentHookStatus | null {
   const item = record(value)
   if (!item) return null
-  const agent = text(item, 'agent')
-  if (agent === '') return null
-  return {
-    agent,
-    state: text(item, 'state'),
-    managedHooksPresent: boolean(item, 'managedHooksPresent')
-  }
-}
-
-function parseAgentHooks(payload: unknown, rawStatuses: unknown[]): AgentHooksInfo {
-  const item = record(payload)
-  return {
-    enabled: boolean(item, 'enabled'),
-    statuses: compact(rawStatuses.map(parseAgentHookStatus))
-  }
+  const agent = trimmedString(item.agent)
+  const state = trimmedString(item.state)
+  const managedHooksPresent = item.managedHooksPresent
+  if (!agent || !state || typeof managedHooksPresent !== 'boolean') return null
+  return { agent, state, managedHooksPresent }
 }
 
 function parseAutomationRun(value: unknown): AutomationRun | null {
@@ -497,19 +496,6 @@ function sourceIssues(value: unknown): string[] {
   return issues
 }
 
-function withRepoConfig(repo: RepoInfo, readConfig: RepoConfigReader): RepoInfo {
-  if (repo.kind !== 'git') return repo
-  const config = readConfig(repo.path)
-  if (!config) return repo
-  return {
-    ...repo,
-    setup: repo.setup.trim() !== '' ? repo.setup : config.setup,
-    archive: repo.archive.trim() !== '' ? repo.archive : config.archive,
-    sharedDirectoryCount: config.sharedDirectories.length,
-    includePathCount: config.includePaths.length
-  }
-}
-
 export async function collectSnapshot(
   run: Runner = runOrcaJson,
   readConfig: RepoConfigReader = readRepoConfig
@@ -695,7 +681,12 @@ export async function collectSnapshot(
   const agentHookStatuses = compact(rawAgentHookStatuses.map(parseAgentHookStatus))
   const droppedHooks = rawAgentHookStatuses.length - agentHookStatuses.length
   if (droppedHooks > 0) markPartial('agent-hooks', droppedDetail(droppedHooks))
-  const agentHooks = parseAgentHooks(payloads.get('agent-hooks'), rawAgentHookStatuses)
+  const hooksPayload = payloads.get('agent-hooks')
+  const hooksEnabled = record(hooksPayload)?.enabled
+  if (hooksPayload !== undefined && typeof hooksEnabled !== 'boolean') {
+    markPartial('agent-hooks', 'enabled 缺失或不是布尔值')
+  }
+  const agentHooks = { enabled: hooksEnabled === true, statuses: agentHookStatuses }
 
   const rawRepos = raw.get('repos') ?? []
   const parsedRepos = compact(rawRepos.map(parseRepo))
@@ -707,9 +698,23 @@ export async function collectSnapshot(
     const matched = matchRepoInfo(ref, parsedRepos)
     if (matched) activeRepos.add(matched)
   }
-  const repos = parsedRepos.map((repo) =>
-    activeRepos.has(repo) ? withRepoConfig(repo, readConfig) : repo
-  )
+  const repos = parsedRepos.map((repo) => {
+    if (repo.kind !== 'git' || !activeRepos.has(repo)) return repo
+    try {
+      const config = readConfig(repo.path)
+      if (!config) return repo
+      return {
+        ...repo,
+        setup: repo.setup.trim() !== '' ? repo.setup : config.setup,
+        archive: repo.archive.trim() !== '' ? repo.archive : config.archive,
+        sharedDirectoryCount: config.sharedDirectories.length,
+        includePathCount: config.includePaths.length
+      }
+    } catch (error) {
+      markPartial('repos', `仓库配置「${repo.name}」读取失败：${errorText(error)}`)
+      return repo
+    }
+  })
 
   const rawHosts = raw.get('hosts') ?? []
   const hosts = compact(rawHosts.map(parseHost))

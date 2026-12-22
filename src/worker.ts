@@ -4,21 +4,28 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
 import { REPORT_SCHEMA_VERSION } from './protocol'
-import type { UsageReport, UsageSnapshot } from './protocol'
+import type { DimensionId, OptionalCapabilityId, UsageReport, UsageSnapshot } from './protocol'
 
 export const REPORT_KEY = 'usage-report'
 
-const DIMENSION_IDS = new Set(['isolation', 'supervision', 'delivery', 'setup', 'hygiene'])
-const OPTIONAL_CAPABILITY_IDS = new Set([
+const CRITERION_IDS = new Map(Object.entries({
+  isolation: ['isolation-non-main', 'isolation-one-session'],
+  supervision: ['supervision-hooks', 'supervision-no-blocked', 'supervision-multi-agent'],
+  delivery: ['delivery-linked-context', 'delivery-stage-signal'],
+  setup: ['setup-hooks', 'setup-shared-paths', 'setup-archive'],
+  hygiene: ['hygiene-checkpoints', 'hygiene-stale', 'hygiene-inactive']
+} satisfies Record<DimensionId, string[]>))
+const OPTIONAL_CAPABILITY_IDS: OptionalCapabilityId[] = [
   'automations',
   'mcp',
   'bots',
   'orchestration',
   'remote',
   'plugins'
-])
+]
 const OPTIONAL_CAPABILITY_STATUSES = new Set(['configured', 'none', 'unknown'])
 const CRITERION_STATUSES = new Set(['met', 'partial', 'unmet', 'not-applicable'])
+const DIMENSION_IDS = [...CRITERION_IDS.keys()]
 const RECOMMENDATION_DIMENSIONS = new Set([...DIMENSION_IDS, 'optional'])
 const SEVERITIES = new Set(['critical', 'high', 'medium', 'low'])
 const GRADES = new Set(['A', 'B', 'C', 'D', 'NA'])
@@ -37,14 +44,21 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string')
 }
 
+function hasExactIds(value: unknown, ids: readonly string[]): value is (Record<string, unknown> & { id: string })[] {
+  if (!Array.isArray(value) || value.length !== ids.length) return false
+  const remaining = new Set(ids)
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !remaining.delete(item.id)) return false
+  }
+  return remaining.size === 0
+}
+
 function isDocLink(value: unknown): boolean {
   return isRecord(value) && typeof value.title === 'string' && typeof value.url === 'string'
 }
 
-function isCriterion(value: unknown): boolean {
+function isCriterion(value: Record<string, unknown>): boolean {
   return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
     typeof value.label === 'string' &&
     typeof value.status === 'string' &&
     CRITERION_STATUSES.has(value.status) &&
@@ -55,27 +69,23 @@ function isCriterion(value: unknown): boolean {
   )
 }
 
-function isDimension(value: unknown): boolean {
+function isDimension(value: Record<string, unknown> & { id: string }): boolean {
+  const ids = CRITERION_IDS.get(value.id)
   return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    DIMENSION_IDS.has(value.id) &&
+    ids !== undefined &&
     typeof value.label === 'string' &&
     (value.score === null || isNumber(value.score)) &&
     isNumber(value.weight) &&
     typeof value.summary === 'string' &&
     Array.isArray(value.docs) &&
     value.docs.every(isDocLink) &&
-    Array.isArray(value.criteria) &&
+    hasExactIds(value.criteria, ids) &&
     value.criteria.every(isCriterion)
   )
 }
 
-function isOptionalCapability(value: unknown): boolean {
+function isOptionalCapability(value: Record<string, unknown>): boolean {
   return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    OPTIONAL_CAPABILITY_IDS.has(value.id) &&
     typeof value.label === 'string' &&
     typeof value.status === 'string' &&
     OPTIONAL_CAPABILITY_STATUSES.has(value.status) &&
@@ -132,9 +142,9 @@ function isReport(value: unknown): value is UsageReport {
     typeof value.confidence === 'string' &&
     CONFIDENCES.has(value.confidence) &&
     typeof value.headline === 'string' &&
-    Array.isArray(value.dimensions) &&
+    hasExactIds(value.dimensions, DIMENSION_IDS) &&
     value.dimensions.every(isDimension) &&
-    Array.isArray(value.optionalCapabilities) &&
+    hasExactIds(value.optionalCapabilities, OPTIONAL_CAPABILITY_IDS) &&
     value.optionalCapabilities.every(isOptionalCapability) &&
     Array.isArray(value.recommendations) &&
     value.recommendations.every(isRecommendation) &&
