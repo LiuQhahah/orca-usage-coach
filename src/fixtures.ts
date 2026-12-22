@@ -1,15 +1,23 @@
 // Deterministic snapshots for tests and `orca plugin check`. Not imported by the panel or worker.
 import { analyzeUsage } from './analyzer'
-import type { AgentSession, UsageReport, UsageSnapshot, Worktree } from './protocol'
+import type {
+  AgentSession,
+  SourceCoverage,
+  UsageReport,
+  UsageSnapshot,
+  Worktree
+} from './protocol'
 
 const NOW = Date.parse('2026-12-15T08:00:00Z')
+const DAY = 24 * 60 * 60 * 1000
 
 function worktree(overrides: Partial<Worktree> & { id: string; name: string }): Worktree {
   const { id, name, ...rest } = overrides
+  const repo = rest.repo ?? name
   return {
     id,
-    repoId: rest.repoId ?? `repo-${rest.repo ?? name}`,
-    repo: rest.repo ?? name,
+    repoId: `repo:${repo}`,
+    repo,
     hostId: rest.hostId ?? 'local',
     name,
     path: `/tmp/${overrides.name}`,
@@ -23,7 +31,8 @@ function worktree(overrides: Partial<Worktree> & { id: string; name: string }): 
     unread: false,
     liveTerminals: 1,
     agentCount: 0,
-    createdAt: NOW - 30 * 24 * 60 * 60 * 1000,
+    createdAt: NOW - 30 * DAY,
+    links: [],
     lastActivityAt: NOW,
     ...rest
   }
@@ -46,6 +55,23 @@ function agent(overrides: Partial<AgentSession> & { id: string; workspace: strin
   }
 }
 
+function okCoverage(): SourceCoverage[] {
+  return [
+    { id: 'worktrees', label: '工作区', status: 'ok', detail: '' },
+    { id: 'repos', label: '仓库', status: 'ok', detail: '' },
+    { id: 'agents', label: 'Agent 会话', status: 'ok', detail: '' },
+    { id: 'agent-hooks', label: 'Agent 状态 hooks', status: 'ok', detail: '' },
+    { id: 'hosts', label: '主机', status: 'ok', detail: '' },
+    { id: 'automations', label: '自动化', status: 'ok', detail: '' },
+    { id: 'plugins', label: '插件', status: 'ok', detail: '' },
+    { id: 'mcp', label: 'MCP', status: 'ok', detail: '' },
+    { id: 'bots', label: 'Bot', status: 'ok', detail: '' },
+    { id: 'orchestration', label: '编排运行', status: 'ok', detail: '' },
+    { id: 'orchestration-mail', label: '编排消息', status: 'ok', detail: '' },
+    { id: 'automation-runs', label: '自动化运行记录', status: 'ok', detail: '' }
+  ]
+}
+
 export function sampleSnapshot(): UsageSnapshot {
   return {
     generatedAt: NOW,
@@ -55,8 +81,7 @@ export function sampleSnapshot(): UsageSnapshot {
         repo: 'Atlas',
         name: 'Atlas',
         isMain: true,
-        status: 'working',
-        liveTerminals: 3
+        status: 'working'
       }),
       worktree({
         id: 'w-cedar',
@@ -64,7 +89,8 @@ export function sampleSnapshot(): UsageSnapshot {
         name: 'cedar',
         branch: 'refs/heads/feature/cedar',
         status: 'working',
-        liveTerminals: 2
+        comment: 'implemented parser; next run tests',
+        links: [{ kind: 'issue', label: 'Issue #42', state: 'open' }]
       }),
       worktree({
         id: 'w-maple',
@@ -73,47 +99,86 @@ export function sampleSnapshot(): UsageSnapshot {
         branch: 'refs/heads/feature/maple'
       }),
       worktree({
-        id: 'w-docs',
-        repo: 'docs',
-        name: 'docs workspace',
-        kind: 'folder-workspace',
-        path: '/tmp/docs',
-        branch: ''
+        id: 'w-release',
+        repo: 'metrics-db',
+        name: 'release',
+        branch: 'refs/heads/feature/release',
+        workspaceStatus: 'in-review',
+        comment: 'ready for review',
+        links: [{ kind: 'pr', label: 'PR #12', state: 'open' }]
+      }),
+      worktree({
+        id: 'w-old',
+        repo: 'dashboard-web',
+        name: 'old-worktree',
+        status: 'inactive',
+        lastActivityAt: NOW - 20 * DAY
       }),
       worktree({
         id: 'w-data',
         repo: 'data-platform',
         name: 'main',
         isMain: true,
-        status: 'active'
-      }),
-      worktree({
-        id: 'w-old',
-        repo: 'old-repo',
-        name: 'old-worktree',
         status: 'inactive',
-        liveTerminals: 0,
-        lastActivityAt: NOW - 10 * 24 * 60 * 60 * 1000
+        lastActivityAt: NOW - 30 * DAY
       }),
       worktree({
-        id: 'w-spec',
-        repo: 'spec',
-        name: 'Spec drafting',
+        id: 'w-docs',
+        repo: 'docs',
+        name: 'docs workspace',
         kind: 'folder-workspace',
-        path: '/tmp/spec',
-        branch: '',
-        status: 'inactive',
-        liveTerminals: 0
+        path: '/tmp/docs',
+        branch: ''
       })
     ],
     agents: [
-      agent({ id: 'a-atlas', workspace: 'Atlas', repo: 'Atlas', worktreeId: 'w-atlas', state: 'waiting' }),
-      agent({ id: 'a-cedar-1', workspace: 'cedar', repo: 'metrics-db', worktreeId: 'w-cedar', state: 'working' }),
-      agent({ id: 'a-cedar-2', workspace: 'cedar', repo: 'metrics-db', worktreeId: 'w-cedar', state: 'working' }),
-      agent({ id: 'a-maple', workspace: 'maple', repo: 'dashboard-web', worktreeId: 'w-maple', state: 'done' }),
-      agent({ id: 'a-docs', workspace: 'docs workspace', worktreeId: 'w-docs', state: 'working' }),
-      agent({ id: 'a-pi', workspace: 'Spec drafting', agent: 'pi', kind: 'chat', worktreeId: 'w-spec', state: 'done' })
+      agent({
+        id: 'a-atlas',
+        workspace: 'Atlas',
+        repo: 'Atlas',
+        worktreeId: 'w-atlas',
+        state: 'waiting'
+      }),
+      agent({
+        id: 'a-cedar-1',
+        workspace: 'cedar',
+        repo: 'metrics-db',
+        worktreeId: 'w-cedar',
+        state: 'working'
+      }),
+      agent({
+        id: 'a-cedar-2',
+        workspace: 'cedar',
+        repo: 'metrics-db',
+        worktreeId: 'w-cedar',
+        agent: 'codex',
+        state: 'working'
+      }),
+      agent({
+        id: 'a-maple',
+        workspace: 'maple',
+        repo: 'dashboard-web',
+        worktreeId: 'w-maple',
+        state: 'done'
+      }),
+      agent({
+        id: 'a-release',
+        workspace: 'release',
+        repo: 'metrics-db',
+        worktreeId: 'w-release',
+        agent: 'codex',
+        state: 'done',
+        updatedAt: NOW - DAY
+      })
     ],
+    agentHooks: {
+      enabled: true,
+      statuses: [
+        { agent: 'dsh', state: 'installed', managedHooksPresent: true },
+        { agent: 'codex', state: 'installed', managedHooksPresent: true },
+        { agent: 'claude', state: 'installed', managedHooksPresent: true }
+      ]
+    },
     automations: [
       {
         id: 'auto-1',
@@ -140,7 +205,7 @@ export function sampleSnapshot(): UsageSnapshot {
             error: 'Orca stopped watching this run after 6h without a completion signal.',
             errorCode: 'watchTimedOut',
             output: 'launch.sh:2: command not found: claude',
-            createdAt: NOW - 24 * 60 * 60 * 1000
+            createdAt: NOW - DAY
           },
           {
             number: 11,
@@ -148,47 +213,66 @@ export function sampleSnapshot(): UsageSnapshot {
             error: 'Orca stopped watching this run after 6h without a completion signal.',
             errorCode: 'watchTimedOut',
             output: 'launch.sh:2: command not found: claude',
-            createdAt: NOW - 48 * 60 * 60 * 1000
+            createdAt: NOW - 2 * DAY
           }
         ]
       }
     ],
     repos: [
       {
-        id: 'repo-Atlas',
+        id: 'repo:Atlas',
         name: 'Atlas',
         path: '/tmp/Atlas',
         kind: 'git',
-        setup: 'npm install',
-        archive: '',
-        visibility: 'hide'
+        setup: 'npm ci',
+        archive: 'npm run clean',
+        visibility: 'hide',
+        sharedDirectoryCount: 0,
+        includePathCount: 2
       },
       {
-        id: 'repo-metrics-db',
+        id: 'repo:metrics-db',
         name: 'metrics-db',
         path: '/tmp/metrics-db',
         kind: 'git',
-        setup: '',
+        setup: 'pnpm install',
         archive: '',
-        visibility: 'hide'
+        visibility: 'hide',
+        sharedDirectoryCount: 2,
+        includePathCount: 0
       },
       {
-        id: 'repo-dashboard-web',
+        id: 'repo:dashboard-web',
         name: 'dashboard-web',
         path: '/tmp/dashboard-web',
         kind: 'git',
         setup: '',
         archive: '',
-        visibility: 'hide'
+        visibility: 'hide',
+        sharedDirectoryCount: 0,
+        includePathCount: 0
       },
       {
-        id: 'repo-docs',
-        name: 'docs',
-        path: '/tmp/docs',
+        id: 'repo:data-platform',
+        name: 'data-platform',
+        path: '/tmp/data-platform',
         kind: 'git',
         setup: '',
         archive: '',
-        visibility: 'hide'
+        visibility: 'hide',
+        sharedDirectoryCount: 0,
+        includePathCount: 0
+      },
+      {
+        id: 'repo:docs',
+        name: 'docs',
+        path: '/tmp/docs',
+        kind: 'folder',
+        setup: '',
+        archive: '',
+        visibility: 'hide',
+        sharedDirectoryCount: 0,
+        includePathCount: 0
       }
     ],
     hosts: [
@@ -266,59 +350,116 @@ export function sampleSnapshot(): UsageSnapshot {
         }
       ]
     },
-    artifacts: {
-      features: [
-        {
-          repo: 'metrics-db',
-          workspace: 'cedar',
-          feature: 'query-cache',
-          done: 2,
-          readyForAgent: 4,
-          readyForHuman: 1,
-          needsTriage: 0,
-          other: 0
-        },
-        {
-          repo: 'dashboard-web',
-          workspace: 'maple',
-          feature: 'chart-panel',
-          done: 1,
-          readyForAgent: 0,
-          readyForHuman: 0,
-          needsTriage: 2,
-          other: 0
-        }
-      ],
-      reviews: [
-        {
-          repo: 'metrics-db',
-          workspace: 'cedar',
-          kind: 'pstack-review',
-          files: 3,
-          finalReport: true
-        }
-      ],
-      scannedWorkspaces: 5,
-      unreadable: 0
-    },
-    coverage: [
-      { id: 'worktrees', label: '工作区', status: 'ok', detail: '' },
-      { id: 'agents', label: 'Agent 会话', status: 'ok', detail: '' },
-      { id: 'automations', label: '自动化', status: 'ok', detail: '' },
-      { id: 'automation-runs', label: '自动化运行记录', status: 'ok', detail: '' },
-      { id: 'repos', label: '仓库', status: 'ok', detail: '' },
-      { id: 'hosts', label: '主机', status: 'ok', detail: '' },
-      { id: 'plugins', label: '插件', status: 'ok', detail: '' },
-      { id: 'mcp', label: 'MCP', status: 'ok', detail: '' },
-      { id: 'bots', label: 'Bot', status: 'ok', detail: '' },
-      { id: 'orchestration', label: '编排运行', status: 'ok', detail: '' },
-      { id: 'orchestration-mail', label: '编排消息', status: 'ok', detail: '' },
-      { id: 'artifacts', label: '工作流产物', status: 'ok', detail: '' }
-    ],
+    coverage: okCoverage(),
     warnings: []
   }
 }
 
+export function healthySnapshot(): UsageSnapshot {
+  const snapshot = sampleSnapshot()
+  snapshot.worktrees = [
+    worktree({
+      id: 'w-atlas',
+      repo: 'Atlas',
+      name: 'Atlas',
+      isMain: true,
+      lastActivityAt: NOW - 40 * DAY
+    }),
+    worktree({
+      id: 'w-cedar',
+      repo: 'metrics-db',
+      name: 'cedar',
+      branch: 'refs/heads/feature/cedar',
+      status: 'working',
+      workspaceStatus: 'in-review',
+      comment: 'implemented parser; ready for review',
+      links: [{ kind: 'issue', label: 'Issue #42', state: 'open' }]
+    }),
+    worktree({
+      id: 'w-maple',
+      repo: 'dashboard-web',
+      name: 'maple',
+      branch: 'refs/heads/feature/maple',
+      status: 'working',
+      workspaceStatus: 'completed',
+      comment: 'shipped; cleanup notes recorded',
+      links: [{ kind: 'issue', label: 'Issue #77', state: 'closed' }]
+    }),
+    worktree({
+      id: 'w-release',
+      repo: 'metrics-db',
+      name: 'release',
+      branch: 'refs/heads/feature/release',
+      workspaceStatus: 'in-review',
+      comment: 'ready for review',
+      links: [{ kind: 'pr', label: 'PR #12', state: 'open' }]
+    })
+  ]
+  snapshot.agents = [
+    agent({
+      id: 'a-cedar-1',
+      workspace: 'cedar',
+      repo: 'metrics-db',
+      worktreeId: 'w-cedar',
+      state: 'working'
+    }),
+    agent({
+      id: 'a-maple',
+      workspace: 'maple',
+      repo: 'dashboard-web',
+      worktreeId: 'w-maple',
+      agent: 'codex',
+      state: 'working'
+    }),
+    agent({
+      id: 'a-release',
+      workspace: 'release',
+      repo: 'metrics-db',
+      worktreeId: 'w-release',
+      agent: 'codex',
+      state: 'done',
+      updatedAt: NOW - DAY
+    })
+  ]
+  snapshot.repos = snapshot.repos.map((repo) => {
+    if (repo.name === 'metrics-db' || repo.name === 'dashboard-web') {
+      return {
+        ...repo,
+        setup: 'pnpm install',
+        archive: 'pnpm clean',
+        sharedDirectoryCount: 2,
+        includePathCount: 1
+      }
+    }
+    return repo
+  })
+  snapshot.automations = [
+    {
+      ...snapshot.automations[0],
+      runs: [
+        {
+          number: 14,
+          status: 'completed',
+          error: '',
+          errorCode: '',
+          output: '',
+          createdAt: NOW
+        }
+      ]
+    }
+  ]
+  snapshot.hosts = [{ name: 'this machine', kind: 'local', connected: true }]
+  snapshot.mcp = [{ name: 'notion', enabledForNewWorkspaces: true, enabledWorkspaceCount: 2 }]
+  snapshot.bots = []
+  snapshot.orchestration = { runs: [], messages: [] }
+  snapshot.plugins = snapshot.plugins.filter((plugin) => plugin.official)
+  return snapshot
+}
+
 export function sampleReport(): UsageReport {
   return analyzeUsage(sampleSnapshot())
+}
+
+export function healthyReport(): UsageReport {
+  return analyzeUsage(healthySnapshot())
 }
