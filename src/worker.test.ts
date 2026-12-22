@@ -6,7 +6,7 @@ import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { analyzeUsage } from './analyzer'
 import { collectSnapshot } from './collector'
-import { parseOrcaYamlConfig, parseWorktreeInclude } from './repo-config'
+import { parseOrcaYamlConfig, parseWorktreeInclude, readRepoConfig } from './repo-config'
 import { healthySnapshot, sampleReport, sampleSnapshot } from './fixtures'
 import type { DimensionId, SourceId, UsageSnapshot } from './protocol'
 
@@ -192,8 +192,10 @@ test('a session with a repo does not fall back to another repo same-name worktre
   ]
 
   const report = analyzeUsage(snapshot)
-  assert.equal(report.dimensions.find((item) => item.id === 'isolation')?.score, null)
-  assert.equal(report.dimensions.find((item) => item.id === 'supervision')?.score, null)
+  const isolation = report.dimensions.find((item) => item.id === 'isolation')
+  assert.equal(isolation?.score, 0)
+  assert.equal(isolation?.criteria.find((item) => item.id === 'isolation-non-main')?.status, 'unmet')
+  assert.equal(report.dimensions.find((item) => item.id === 'supervision')?.score, 70)
   assert.ok(report.warnings.some((warning) => warning.includes('无法匹配到工作区')))
 })
 
@@ -216,7 +218,10 @@ test('duplicate repo and workspace pairs stay unresolved', () => {
   ]
 
   const report = analyzeUsage(snapshot)
-  assert.equal(report.dimensions.find((item) => item.id === 'isolation')?.score, null)
+  const isolation = report.dimensions.find((item) => item.id === 'isolation')
+  assert.equal(isolation?.score, 0)
+  assert.equal(isolation?.criteria.find((item) => item.id === 'isolation-non-main')?.status, 'unmet')
+  assert.equal(report.dimensions.find((item) => item.id === 'supervision')?.score, 70)
 })
 
 test('duplicate sessions are grouped by worktree id and avoid claiming concurrent writes', () => {
@@ -344,6 +349,26 @@ test('recommends moving off main when only main worktrees exist', () => {
   assert.ok((report.dimensions.find((item) => item.id === 'isolation')?.score ?? 100) < 100)
 })
 
+test('a main-worktree-only session can recover all isolation points but earns no delivery credit', () => {
+  const snapshot = sampleSnapshot()
+  const main = snapshot.worktrees.find((item) => item.id === 'w-atlas')!
+  const agent = snapshot.agents.find((item) => item.id === 'a-atlas')!
+  snapshot.worktrees = [{
+    ...main,
+    workspaceStatus: 'completed',
+    links: [{ kind: 'pr', label: 'PR #1', state: 'open' }]
+  }]
+  snapshot.agents = [{ ...agent, state: 'done' }]
+
+  const report = analyzeUsage(snapshot)
+  const isolation = report.dimensions.find((item) => item.id === 'isolation')
+  assert.equal(isolation?.criteria.find((item) => item.id === 'isolation-one-session')?.status, 'not-applicable')
+  assert.equal(report.recommendations.find((item) => item.id === 'main-worktree-agents')?.points, 25)
+  const delivery = report.dimensions.find((item) => item.id === 'delivery')
+  assert.equal(delivery?.score, 0)
+  assert.ok(delivery?.criteria.every((item) => item.status === 'not-applicable'))
+})
+
 test('disabling agent status hooks lowers supervision and recommends fixing hooks', () => {
   const snapshot = sampleSnapshot()
   snapshot.agentHooks = { enabled: false, statuses: [] }
@@ -418,6 +443,37 @@ test('inapplicable criteria are excluded while missing practices score zero', ()
     'unmet'
   )
   assert.notEqual(report.score, null)
+})
+
+test('a dimension earning 57.5 out of 100 rounds to 58 before weighting the total', () => {
+  const snapshot = healthySnapshot()
+  const base = snapshot.worktrees[1]
+  snapshot.worktrees = Array.from({ length: 4 }, (_, index) => ({
+    ...base,
+    id: `w-${index}`,
+    repoId: `repo-${index}`,
+    workspaceStatus: 'in-progress',
+    status: index >= 2 ? 'inactive' : 'working',
+    lastActivityAt: snapshot.generatedAt - (index === 3 ? 8 * 86_400_000 : 0)
+  }))
+  snapshot.agents = snapshot.agents.slice(0, 2).map((agent, index) => ({
+    ...agent,
+    worktreeId: `w-${index}`
+  }))
+  snapshot.repos = snapshot.worktrees.map((worktree, index) => ({
+    ...snapshot.repos[0],
+    id: worktree.repoId,
+    setup: index === 0 ? '' : 'npm ci',
+    sharedDirectoryCount: 0,
+    includePathCount: 0
+  }))
+
+  const report = analyzeUsage(snapshot)
+  const setup = report.dimensions.find((item) => item.id === 'setup')
+  assert.deepEqual(setup?.criteria.map((item) => item.earned), [37.5, 0, 20])
+  assert.equal(setup?.criteria.reduce((sum, item) => sum + item.points, 0), 100)
+  assert.equal(setup?.score, 58)
+  assert.equal(report.score, 78)
 })
 
 test('no usage is insufficient rather than a low score', () => {
@@ -529,6 +585,68 @@ test('collector merges embedded worktree agents and maps links, hooks and repo c
   assert.equal(snapshot.repos[0].archive, 'pnpm clean')
   assert.equal(snapshot.repos[0].sharedDirectoryCount, 1)
   assert.equal(snapshot.repos[0].includePathCount, 2)
+})
+
+test('invalid PR metadata and generic project links do not earn delivery credit', async () => {
+  const invalidLinks = [
+    false, true, {}, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '  ', '0', '-2',
+    { number: 0 }, { number: '7' }, { number: 1.5 }, { title: ' ', url: '' }
+  ]
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      const lastActivityAt = Date.now()
+      return {
+        worktrees: [
+          ...invalidLinks.map((linkedPR, index) => ({ worktreeId: `w${index}`, lastActivityAt, linkedPR })),
+          { worktreeId: 'project', lastActivityAt, linkedItems: [{ kind: 'project', title: 'Roadmap' }] }
+        ]
+      }
+    }
+    return emptyCollectorSource(key)
+  })
+
+  assert.deepEqual(snapshot.worktrees.slice(0, -1).map((worktree) => worktree.links), invalidLinks.map(() => []))
+  assert.equal(snapshot.worktrees.find((worktree) => worktree.id === 'project')?.links[0]?.kind, 'item')
+  const delivery = analyzeUsage(snapshot).dimensions.find((item) => item.id === 'delivery')
+  assert.equal(delivery?.score, 0)
+  assert.ok(delivery?.criteria.every((item) => item.status === 'unmet'))
+})
+
+test('collector keeps valid scalar, object, and provider URL links', async () => {
+  const linkedPRs = [
+    7, 'PR-8', { id: 9 }, { key: 'ten' }, { identifier: 'eleven' },
+    { title: 'Fix' }, { href: 'https://example.test/fix' }
+  ]
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      return {
+        worktrees: [
+          ...linkedPRs.map((linkedPR, index) => ({ worktreeId: `w${index}`, linkedPR })),
+          {
+            worktreeId: 'provider-links',
+            linkedItems: [
+              { type: 'pull-request' },
+              { type: 'gitlab-mr' },
+              { url: 'https://gitlab.example.test/group/repo/-/merge_requests/1' },
+              { url: 'https://gitlab.example.test/group/repo/-/issues/2' },
+              { url: 'https://jira.example.test/browse/KEY-3' },
+              { url: 'https://github.example.test/group/repo/issues/4' },
+              { url: 'https://github.example.test/group/repo/pull/5' }
+            ]
+          }
+        ]
+      }
+    }
+    return emptyCollectorSource(key)
+  })
+  assert.deepEqual(snapshot.worktrees.slice(0, -1).map((item) => item.links[0]?.label), [
+    'PR 7', 'PR PR-8', 'PR #9', 'PR #ten', 'PR #eleven', 'PR Fix', 'PR https://example.test/fix'
+  ])
+  assert.deepEqual(snapshot.worktrees.at(-1)?.links.map((item) => item.kind), [
+    'pr', 'gitlab-mr', 'gitlab-mr', 'gitlab-issue', 'jira', 'issue', 'pr'
+  ])
 })
 
 test('collector records automation-runs coverage when automations list fails', async () => {
@@ -744,6 +862,56 @@ test('parses orca.yaml config and .worktreeinclude literal paths', () => {
     ),
     ['.env', '.env.local', '.vscode/settings.json']
   )
+})
+
+test('quoted orca.yaml sections and YAML flow mappings preserve config values', () => {
+  assert.deepEqual(
+    parseOrcaYamlConfig([
+      '"scripts": { setup: "npm run setup -- a,b", archive: npm run clean } # scripts',
+      "'worktree': { sharedDirectories: [node_modules, '.cache,local'] }"
+    ].join('\n')),
+    { setup: 'npm run setup -- a,b', archive: 'npm run clean', sharedDirectories: ['node_modules', '.cache,local'] }
+  )
+  assert.deepEqual(
+    parseOrcaYamlConfig([
+      '"scripts":',
+      "  setup: 'npm ci'",
+      "'worktree': # paths",
+      '  sharedDirectories:',
+      '  - node_modules',
+      "  - '.cache,local' # keep comma",
+      '  unrelated:',
+      '  - ignored'
+    ].join('\n')),
+    { setup: 'npm ci', archive: '', sharedDirectories: ['node_modules', '.cache,local'] }
+  )
+})
+
+test('repo config reads distinguish missing files from unreadable files', () => {
+  assert.equal(readRepoConfig('docs'), null)
+  assert.throws(() => readRepoConfig('README.md'), /README\.md\/orca\.yaml.*ENOTDIR/)
+})
+
+test('an unreadable active repo config withholds setup without discarding repo data', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      return { worktrees: [{ worktreeId: 'w1', repo: 'demo', lastActivityAt: Date.now() }] }
+    }
+    if (key === 'repo list') {
+      return { repos: [{ kind: 'git', path: '/repo/demo', displayName: 'demo', hookSettings: { scripts: { setup: 'npm ci' } } }] }
+    }
+    return emptyCollectorSource(key)
+  }, () => { throw new Error('orca.yaml: permission denied') })
+
+  assert.equal(snapshot.repos[0]?.setup, 'npm ci')
+  assert.equal(snapshot.coverage.find((item) => item.id === 'repos')?.status, 'partial')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('demo') && warning.includes('orca.yaml')))
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.dimensions.find((item) => item.id === 'setup')?.score, null)
+  assert.equal(report.score, null)
+  assert.equal(report.confidence, 'partial')
+  assert.ok(!report.recommendations.some((item) => item.dimension === 'setup'))
 })
 
 test('collector reads repo config only for active repos without overriding local hooks', async () => {
@@ -1016,6 +1184,31 @@ test('recent sessions that cannot be resolved count against isolation instead of
   assert.ok((criterion?.evidence ?? '').includes('无法定位'))
 })
 
+test('an active unresolved session lowers isolation and supervision without withholding scores', () => {
+  const snapshot = healthySnapshot()
+  snapshot.agents.push({
+    ...snapshot.agents[0],
+    id: 'a-unresolved',
+    workspace: 'missing-workspace',
+    worktreeId: 'missing-id',
+    state: 'blocked'
+  })
+
+  const report = analyzeUsage(snapshot)
+  const isolation = report.dimensions.find((item) => item.id === 'isolation')
+  assert.equal(isolation?.score, 85)
+  assert.equal(isolation?.criteria.find((item) => item.id === 'isolation-non-main')?.status, 'partial')
+  const supervision = report.dimensions.find((item) => item.id === 'supervision')
+  const blocked = supervision?.criteria.find((item) => item.id === 'supervision-no-blocked')
+  assert.equal(supervision?.score, 90)
+  assert.equal(blocked?.earned, 20)
+  assert.ok(blocked?.evidence.includes('3 个活跃会话中 1 个 blocked'))
+  assert.equal(report.dimensions.find((item) => item.id === 'hygiene')?.score, 100)
+  assert.equal(report.score, 95)
+  const warning = report.warnings.find((item) => item.includes('无法匹配到工作区'))
+  assert.ok(warning?.includes('按未满足计'))
+})
+
 test('folder workspace agents do not activate matching git repo setup coverage', () => {
   const snapshot = sampleSnapshot()
   snapshot.worktrees = snapshot.worktrees.filter((worktree) => worktree.id === 'w-docs')
@@ -1041,6 +1234,31 @@ test('folder workspace agents do not activate matching git repo setup coverage',
   )
 })
 
+test('folder workspace sessions count for concurrency but do not earn Git worktree credit', () => {
+  const snapshot = sampleSnapshot()
+  const folder = snapshot.worktrees.find((worktree) => worktree.id === 'w-docs')!
+  snapshot.worktrees = [folder]
+  snapshot.agents = [{ ...snapshot.agents[0], worktreeId: folder.id, state: 'working' }]
+
+  const single = analyzeUsage(snapshot)
+  const isolation = single.dimensions.find((item) => item.id === 'isolation')
+  const nonMain = isolation?.criteria.find((item) => item.id === 'isolation-non-main')
+  assert.equal(nonMain?.status, 'unmet')
+  assert.equal(nonMain?.earned, 0)
+  assert.equal(isolation?.criteria.find((item) => item.id === 'isolation-one-session')?.status, 'met')
+  assert.ok(!single.wins.some((win) => win.includes('在非 main')))
+
+  for (const worktreeId of [folder.id, 'second-folder']) {
+    snapshot.worktrees = [folder, { ...folder, id: 'second-folder', name: 'other folder' }]
+    snapshot.agents = [snapshot.agents[0], { ...snapshot.agents[0], id: 'a-second', worktreeId }]
+    const report = analyzeUsage(snapshot)
+    const multi = report.dimensions.find((item) => item.id === 'supervision')
+      ?.criteria.find((item) => item.id === 'supervision-multi-agent')
+    assert.equal(multi?.status, 'unmet', worktreeId)
+    assert.ok(!report.wins.some((win) => win.includes('天跨')))
+  }
+})
+
 test('generic item links do not satisfy linked PR/issue context', () => {
   const snapshot = sampleSnapshot()
   snapshot.worktrees = snapshot.worktrees.map((worktree) => {
@@ -1063,18 +1281,40 @@ test('generic item links do not satisfy linked PR/issue context', () => {
   assert.equal(criterion?.status, 'unmet')
 })
 
-test('automation run source failure marks automations capability unknown', () => {
-  const snapshot = sampleSnapshot()
+test('optional source failures suppress unsupported wins and counts without affecting score', () => {
+  const snapshot = healthySnapshot()
+  snapshot.worktrees = snapshot.worktrees.map((worktree) => ({ ...worktree, comment: '' }))
+  snapshot.repos = snapshot.repos.map((repo) => ({ ...repo, setup: '' }))
+  const baseline = analyzeUsage(snapshot)
+  assert.ok(baseline.wins.some((win) => win.includes('最近没有失败')))
+  snapshot.automations[0].runs = []
+  snapshot.automations[0].runsAvailable = false
+  snapshot.mcp = []
   snapshot.coverage = snapshot.coverage.map((item) =>
-    item.id === 'automation-runs'
-      ? { ...item, status: 'failed' as const, detail: 'runs unavailable' }
+    ['automation-runs', 'mcp', 'bots'].includes(item.id)
+      ? { ...item, status: 'failed', detail: 'source unavailable' }
       : item
   )
+
   const report = analyzeUsage(snapshot)
-  assert.equal(report.score, sampleReport().score)
+  assert.equal(report.score, baseline.score)
+  assert.equal(report.confidence, 'partial')
+  for (const id of ['automations', 'mcp', 'bots']) {
+    assert.equal(report.optionalCapabilities.find((item) => item.id === id)?.status, 'unknown')
+  }
+  assert.ok(!report.wins.some((win) => win.includes('最近没有失败')))
   assert.equal(
-    report.optionalCapabilities.find((item) => item.id === 'automations')?.status,
-    'unknown'
+    report.metrics.find((item) => item.label === '可选能力')?.value,
+    '1 自动化 / 数据不可用 MCP / 数据不可用 Bot'
+  )
+
+  snapshot.automations = []
+  snapshot.coverage = snapshot.coverage.map((item) =>
+    item.id === 'automations' ? { ...item, status: 'failed', detail: 'source unavailable' } : item
+  )
+  assert.equal(
+    analyzeUsage(snapshot).metrics.find((item) => item.label === '可选能力')?.value,
+    '数据不可用 自动化 / 数据不可用 MCP / 数据不可用 Bot'
   )
 })
 
@@ -1302,6 +1542,32 @@ test('collector marks malformed rows as partial coverage', async () => {
   assert.ok(snapshot.warnings.some((warning) => warning.includes('1 条记录无法解析')))
 })
 
+test('malformed agent status hooks are partial data and withhold supervision', async () => {
+  const statuses = [
+    { agent: 'codex', state: 'installed' },
+    { agent: ' ', state: 'installed', managedHooksPresent: true },
+    { agent: 'claude', state: '', managedHooksPresent: true },
+    { agent: 'dsh', state: 'installed', managedHooksPresent: true }
+  ]
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      return { worktrees: [{ worktreeId: 'w1', lastActivityAt: Date.now(), agents: [{ agent: 'dsh', state: 'working' }] }] }
+    }
+    if (key === 'agent hooks status') return { statuses }
+    return emptyCollectorSource(key)
+  })
+
+  assert.deepEqual(snapshot.agentHooks.statuses, [statuses[3]])
+  assert.equal(snapshot.coverage.find((item) => item.id === 'agent-hooks')?.status, 'partial')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('Agent 状态 hooks') && warning.includes('enabled')))
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('Agent 状态 hooks') && warning.includes('3 条记录无法解析')))
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.dimensions.find((item) => item.id === 'supervision')?.score, null)
+  assert.equal(report.score, null)
+  assert.ok(!report.recommendations.some((item) => item.id === 'agent-status-hooks'))
+})
+
 test('worker rescans a same-schema report whose nested fields are malformed', async () => {
   const main = await import('./worker')
   const broken = {
@@ -1320,6 +1586,39 @@ test('worker rescans a same-schema report whose nested fields are malformed', as
   assert.equal(scans, 1)
   assert.equal(answer.dimensions.length, 5)
   await worker.deactivate()
+})
+
+test('only complete same-schema reports can be served from cache', async () => {
+  const main = await import('./worker')
+  const report = sampleReport()
+  const { dimensions, optionalCapabilities } = report
+  const [isolation, supervision, ...rest] = dimensions
+  const malformed = {
+    'missing dimension': { dimensions: dimensions.slice(1) },
+    'empty dimensions': { dimensions: [] },
+    'duplicate dimension': { dimensions: [isolation, isolation, ...rest] },
+    'empty criteria': { dimensions: [{ ...isolation, criteria: [] }, supervision, ...rest] },
+    'duplicate criterion': { dimensions: [{ ...isolation, criteria: [isolation.criteria[0], isolation.criteria[0]] }, supervision, ...rest] },
+    'criterion in wrong dimension': { dimensions: [{ ...isolation, criteria: [supervision.criteria[0], isolation.criteria[1]] }, supervision, ...rest] },
+    'missing capability': { optionalCapabilities: optionalCapabilities.slice(1) },
+    'duplicate capability': { optionalCapabilities: [optionalCapabilities[1], ...optionalCapabilities.slice(1)] }
+  } satisfies Record<string, Partial<typeof report>>
+
+  for (const [label, fields] of Object.entries(malformed)) {
+    let scans = 0
+    const worker = await mountWith(async () => {
+      scans += 1
+      return sampleSnapshot()
+    }, { [main.REPORT_KEY]: { ...report, ...fields } })
+    try {
+      assert.deepEqual(await worker.request('usage.get'), report, label)
+      assert.equal(scans, 1, label)
+      assert.deepEqual(await worker.request('usage.get'), report, label)
+      assert.equal(scans, 1, label)
+    } finally {
+      await worker.deactivate()
+    }
+  }
 })
 
 test('worktree resolution scopes duplicate ids and names by host', () => {
@@ -1559,6 +1858,21 @@ test('cancelled orchestration tasks are not counted as blocked', () => {
   const report = analyzeUsage(snapshot)
   const capability = report.optionalCapabilities.find((item) => item.id === 'orchestration')
   assert.equal(capability?.warning, '')
+})
+
+test('an unresolved gate is pending but an unblocked task is not stalled', () => {
+  const snapshot = sampleSnapshot()
+  const baseline = analyzeUsage(snapshot)
+  const run = snapshot.orchestration.runs[0]
+  run.gates[0].status = 'unresolved'
+  run.tasks[1].status = 'unblocked'
+
+  const report = analyzeUsage(snapshot)
+  assert.equal(report.score, baseline.score)
+  assert.equal(
+    report.optionalCapabilities.find((item) => item.id === 'orchestration')?.warning,
+    '1 个待处理决策门、0 个阻塞任务。'
+  )
 })
 
 test('external plugin count excludes the coach itself, official, and local dev plugins', () => {
