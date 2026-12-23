@@ -1,4 +1,5 @@
-// The Usage Coach panel: one score, six dimensions, a workflow profile, evidence and next actions.
+// The Usage Coach panel: one doc-grounded score, five dimensions with criteria and citations,
+// informational optional capabilities, evidence and next actions.
 import {
   atom,
   Badge,
@@ -10,6 +11,7 @@ import {
   Grid,
   Heading,
   KeyValue,
+  Link,
   List,
   ListItem,
   plugin,
@@ -23,7 +25,13 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Recommendation, Severity, UsageReport, WorkflowPattern } from './protocol'
+import type {
+  CriterionStatus,
+  OptionalCapability,
+  Recommendation,
+  Severity,
+  UsageReport
+} from './protocol'
 
 const report = atom<UsageReport | null>(null)
 const loading = atom(true)
@@ -81,24 +89,46 @@ function severityLabel(severity: Severity): string {
 }
 
 function dimensionLabel(id: Recommendation['dimension']): string {
-  if (id === 'workspace') return '工作区隔离'
-  if (id === 'agents') return 'Agent 协作'
-  if (id === 'workflows') return '工作流编排'
-  if (id === 'automations') return '自动化可靠性'
-  if (id === 'infrastructure') return '配置与集成'
-  return '日常整理'
+  if (id === 'isolation') return '工作区隔离'
+  if (id === 'supervision') return 'Agent 监督'
+  if (id === 'delivery') return '评审与交付'
+  if (id === 'setup') return '可复现配置'
+  if (id === 'hygiene') return '检查点与清理'
+  return '可选能力（不计分）'
 }
 
-function workflowStatusLabel(workflow: WorkflowPattern): string {
-  if (workflow.status === 'detected') return `${workflow.count} 项`
-  if (workflow.status === 'unknown') return '数据不可用'
-  return '未检测到'
+function criterionStatusLabel(status: CriterionStatus): string {
+  if (status === 'met') return '满足'
+  if (status === 'partial') return '部分满足'
+  if (status === 'unmet') return '未满足'
+  return '不适用'
 }
 
-function workflowBadgeLabel(workflow: WorkflowPattern): string {
-  if (workflow.status === 'detected') return '已识别'
-  if (workflow.status === 'unknown') return '数据缺口'
-  return '未发现'
+function criterionTone(
+  status: CriterionStatus
+): 'success' | 'warning' | 'danger' | 'neutral' {
+  if (status === 'met') return 'success'
+  if (status === 'partial') return 'warning'
+  if (status === 'unmet') return 'danger'
+  return 'neutral'
+}
+
+function optionalStatusLabel(capability: OptionalCapability): string {
+  if (capability.status === 'configured') return '已配置'
+  if (capability.status === 'unknown') return '数据不可用'
+  return '未配置'
+}
+
+function optionalTone(
+  capability: OptionalCapability
+): 'success' | 'accent' | 'warning' | 'neutral' {
+  if (capability.status === 'configured') return capability.warning ? 'warning' : 'accent'
+  if (capability.status === 'unknown') return 'warning'
+  return 'neutral'
+}
+
+function formatPoints(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1)
 }
 
 function severityTone(severity: Severity): 'danger' | 'warning' | 'accent' | 'neutral' {
@@ -129,8 +159,13 @@ function RecommendationView({ item, index }: { item: Recommendation; index: numb
         <Text size="sm">{item.action}</Text>
         <Text muted size="xs">
           {item.points === null
-            ? '数据不足，暂不估算可改善分数'
-            : `预计可改善综合分 +${item.points}`}
+            ? '总分缺失，暂不估算改善分数'
+            : item.points > 0
+              ? `预计可改善综合分 +${item.points}`
+              : '可选能力 · 不计分'}
+        </Text>
+        <Text muted size="xs">
+          <Link href={item.doc.url}>{item.doc.title}</Link>
         </Text>
       </Stack>
     </Collapsible>
@@ -148,7 +183,7 @@ export default function Panel() {
         <Heading level={1}>Orca 使用体检</Heading>
         <Spinner label="扫描 Orca 使用情况" />
         <Text muted size="sm">
-          正在通过 Orca CLI 读取工作区、agent、自动化和插件状态…
+          正在通过 Orca CLI 读取工作区、Agent、hooks 与仓库配置…
         </Text>
       </Stack>
     )
@@ -177,7 +212,7 @@ export default function Panel() {
         <Stack gap="xs">
           <Heading level={1}>Orca 使用体检</Heading>
           <Text muted size="xs">
-            从工作区、agent、工作流、自动化、配置和整理六个维度打分
+            按 Orca 官方文档的核心工作流 rubric，从五个维度打分
           </Text>
         </Stack>
         <Button variant="outline" size="sm" onPress={() => void scan(true)} disabled={busy}>
@@ -216,7 +251,10 @@ export default function Panel() {
       </Card>
 
       <Stack gap="sm">
-        <Heading level={2}>六个维度</Heading>
+        <Heading level={2}>五个维度</Heading>
+        <Text muted size="xs">
+          每条标准都对应 Orca 官方文档；最近实践按 14 天窗口评估，清理类标准检查全部未归档工作区。
+        </Text>
         <Grid columns={2} gap="sm">
           {current.dimensions.map((dimension) => (
             <Card
@@ -235,11 +273,38 @@ export default function Panel() {
                   权重 {dimension.weight}%
                 </Text>
                 <Text size="xs">{dimension.summary}</Text>
-                {dimension.findings.map((finding) => (
-                  <Text key={finding.id} muted size="xs">
-                    −{finding.points} · {finding.label}
+                {dimension.score !== null ? (
+                  dimension.criteria.map((item) => (
+                    <Stack key={item.id} gap="none">
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone={criterionTone(item.status)}>
+                          {criterionStatusLabel(item.status)}
+                        </Badge>
+                        <Text size="xs">{item.label}</Text>
+                      </Row>
+                      <Text muted size="xs">
+                        {item.status === 'not-applicable'
+                          ? '不计入分母'
+                          : `${formatPoints(item.earned)} / ${item.points} 分`}{' '}
+                        · {item.evidence}
+                      </Text>
+                      <Text muted size="xs">
+                        <Link href={item.doc.url}>{item.doc.title}</Link>
+                      </Text>
+                    </Stack>
+                  ))
+                ) : (
+                  <Text muted size="xs">
+                    数据缺口导致本维度未评分，不能用“不适用”代替。
                   </Text>
-                ))}
+                )}
+                <Row gap="xs" wrap>
+                  {dimension.docs.map((doc) => (
+                    <Text key={doc.url} muted size="xs">
+                      <Link href={doc.url}>{doc.title}</Link>
+                    </Text>
+                  ))}
+                </Row>
               </Stack>
             </Card>
           ))}
@@ -247,34 +312,26 @@ export default function Panel() {
       </Stack>
 
       <Stack gap="sm">
-        <Heading level={2}>工作流画像</Heading>
+        <Heading level={2}>可选能力与扩展（不计分）</Heading>
         <Text muted size="xs">
-          基于工作区、Agent 会话、Bot、Orca 编排记录和本地工作流产物识别；使用更多模式不等于更好。
+          Automations、MCP、Bots、Orchestration、远程主机和插件是官方可选/实验能力；未使用不扣分，配置问题只作为建议与提醒。
         </Text>
         <Grid columns={2} gap="sm">
-          {current.workflows.map((workflow) => (
-            <Card
-              key={workflow.id}
-              title={`${workflow.label} · ${workflowStatusLabel(workflow)}`}
-            >
+          {current.optionalCapabilities.map((capability) => (
+            <Card key={capability.id} title={capability.label}>
               <Stack gap="xs">
-                <Badge
-                  tone={
-                    workflow.status === 'detected'
-                      ? 'success'
-                      : workflow.status === 'unknown'
-                        ? 'warning'
-                        : 'neutral'
-                  }
-                >
-                  {workflowBadgeLabel(workflow)}
+                <Badge tone={optionalTone(capability)}>
+                  {optionalStatusLabel(capability)}
                 </Badge>
-                <Text size="xs">{workflow.summary}</Text>
-                {workflow.evidence.map((line, index) => (
-                  <Text key={`${line}-${index}`} muted size="xs">
-                    {line}
+                <Text size="xs">{capability.summary}</Text>
+                {capability.warning ? (
+                  <Text tone="warning" size="xs">
+                    {capability.warning}
                   </Text>
-                ))}
+                ) : null}
+                <Text muted size="xs">
+                  <Link href={capability.doc.url}>{capability.doc.title}</Link>
+                </Text>
               </Stack>
             </Card>
           ))}
@@ -295,8 +352,8 @@ export default function Panel() {
           数据不足或不完整，先处理下方提示。
         </Callout>
       ) : (
-        <Callout tone="success" title="没有发现明显问题">
-          当前使用方式很健康，继续保持。
+        <Callout tone="success" title="当前没有未满足的核心标准">
+          继续按官方核心流程使用 Orca。
         </Callout>
       )}
 

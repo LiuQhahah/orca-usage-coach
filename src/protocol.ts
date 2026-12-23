@@ -1,46 +1,29 @@
 // The panel <-> worker contract and the data types shared by the collector, analyzer and UI.
 export type Severity = 'critical' | 'high' | 'medium' | 'low'
 
-export type DimensionId =
-  | 'workspace'
-  | 'agents'
-  | 'workflows'
-  | 'automations'
-  | 'infrastructure'
-  | 'hygiene'
+export type DimensionId = 'isolation' | 'supervision' | 'delivery' | 'setup' | 'hygiene'
+
+export type RecommendationDimension = DimensionId | 'optional'
 
 export type Confidence = 'complete' | 'partial' | 'insufficient'
 
-export const DEDUCTION_IDS = {
-  mainWorktreeAgents: 'main-worktree-agents',
-  noNonMainWorktrees: 'no-non-main-worktrees',
-  duplicateAgents: 'duplicate-agents',
-  noActiveAgents: 'no-active-agents',
-  blockedAgents: 'blocked-agents',
-  waitingAgents: 'waiting-agents',
-  automationNone: 'automation-none',
-  repoSetup: 'repo-setup',
-  repoArchive: 'repo-archive',
-  remoteHosts: 'remote-hosts',
-  mcpIdle: 'mcp-idle',
-  staleHygiene: 'stale-hygiene',
-  inactiveHygiene: 'inactive-hygiene',
-  inProgressHygiene: 'in-progress-hygiene',
-  commentsMissing: 'comments-missing',
-  unreadWorktrees: 'unread-worktrees',
-  terminalSurplus: 'terminal-surplus',
-  workflowQueueStalled: 'workflow-queue-stalled',
-  workflowGatesPending: 'workflow-gates-pending'
-} as const
+export type CriterionStatus = 'met' | 'partial' | 'unmet' | 'not-applicable'
 
-export type DeductionId =
-  | (typeof DEDUCTION_IDS)[keyof typeof DEDUCTION_IDS]
-  | `automation-failure-${string}`
+export type DocLink = {
+  title: string
+  url: string
+}
 
-export type Deduction = {
-  id: DeductionId
+export type Criterion = {
+  id: string
   label: string
+  status: CriterionStatus
+  /** Dimension-local points earned out of `points`. */
+  earned: number
+  /** Dimension-local points available when the criterion applies. */
   points: number
+  evidence: string
+  doc: DocLink
 }
 
 export type Dimension = {
@@ -49,12 +32,33 @@ export type Dimension = {
   score: number | null
   weight: number
   summary: string
-  findings: Deduction[]
+  docs: DocLink[]
+  criteria: Criterion[]
+}
+
+export type OptionalCapabilityId =
+  | 'automations'
+  | 'mcp'
+  | 'bots'
+  | 'orchestration'
+  | 'remote'
+  | 'plugins'
+
+export type OptionalCapabilityStatus = 'configured' | 'none' | 'unknown'
+
+export type OptionalCapability = {
+  id: OptionalCapabilityId
+  label: string
+  status: OptionalCapabilityStatus
+  summary: string
+  warning: string
+  doc: DocLink
 }
 
 export type SourceId =
   | 'worktrees'
   | 'agents'
+  | 'agent-hooks'
   | 'automations'
   | 'automation-runs'
   | 'repos'
@@ -64,28 +68,6 @@ export type SourceId =
   | 'bots'
   | 'orchestration'
   | 'orchestration-mail'
-  | 'artifacts'
-
-export type WorkflowPatternId =
-  | 'serial'
-  | 'parallel-worktrees'
-  | 'skill-pipeline'
-  | 'verification-loop'
-  | 'scheduled-automation'
-  | 'bot-roles'
-  | 'builtin-orchestration'
-  | 'handoff'
-
-export type WorkflowPatternStatus = 'detected' | 'not-detected' | 'unknown'
-
-export type WorkflowPattern = {
-  id: WorkflowPatternId
-  label: string
-  status: WorkflowPatternStatus
-  count: number
-  summary: string
-  evidence: string[]
-}
 
 export type SourceCoverage = {
   id: SourceId
@@ -97,12 +79,13 @@ export type SourceCoverage = {
 export type Recommendation = {
   id: string
   severity: Severity
-  dimension: DimensionId
+  dimension: RecommendationDimension
   title: string
   detail: string
   action: string
-  /** Estimated overall points recovered by resolving this recommendation; null when no total score exists. */
+  /** Estimated overall points recovered; 0 for optional advice; null when the total score is withheld. */
   points: number | null
+  doc: DocLink
 }
 
 export type Metric = {
@@ -119,7 +102,7 @@ export type UsageReport = {
   confidence: Confidence
   headline: string
   dimensions: Dimension[]
-  workflows: WorkflowPattern[]
+  optionalCapabilities: OptionalCapability[]
   recommendations: Recommendation[]
   wins: string[]
   metrics: Metric[]
@@ -127,9 +110,24 @@ export type UsageReport = {
   coverage: SourceCoverage[]
 }
 
-export const REPORT_SCHEMA_VERSION = 4
+export const REPORT_SCHEMA_VERSION = 3
 
 // ---- Raw data collected from the Orca CLI ------------------------------------------------
+
+export type WorktreeLinkKind =
+  | 'pr'
+  | 'issue'
+  | 'linear'
+  | 'jira'
+  | 'gitlab-mr'
+  | 'gitlab-issue'
+  | 'item'
+
+export type WorktreeLink = {
+  kind: WorktreeLinkKind
+  label: string
+  state: string
+}
 
 export type Worktree = {
   id: string
@@ -149,6 +147,7 @@ export type Worktree = {
   liveTerminals: number
   agentCount: number
   createdAt: number
+  links: WorktreeLink[]
   lastActivityAt: number
 }
 
@@ -163,6 +162,17 @@ export type AgentSession = {
   hostId: string
   worktreeId: string
   updatedAt: number
+}
+
+export type AgentHookStatus = {
+  agent: string
+  state: string
+  managedHooksPresent: boolean
+}
+
+export type AgentHooksInfo = {
+  enabled: boolean
+  statuses: AgentHookStatus[]
 }
 
 export type AutomationRun = {
@@ -195,6 +205,8 @@ export type RepoInfo = {
   setup: string
   archive: string
   visibility: string
+  sharedDirectoryCount: number
+  includePathCount: number
 }
 
 export type HostInfo = {
@@ -263,36 +275,11 @@ export type OrchestrationInfo = {
   messages: OrchestrationMessage[]
 }
 
-export type ScratchFeature = {
-  repo: string
-  workspace: string
-  feature: string
-  done: number
-  readyForAgent: number
-  readyForHuman: number
-  needsTriage: number
-  other: number
-}
-
-export type ReviewArtifact = {
-  repo: string
-  workspace: string
-  kind: string
-  files: number
-  finalReport: boolean
-}
-
-export type WorkflowArtifacts = {
-  features: ScratchFeature[]
-  reviews: ReviewArtifact[]
-  scannedWorkspaces: number
-  unreadable: number
-}
-
 export type UsageSnapshot = {
   generatedAt: number
   worktrees: Worktree[]
   agents: AgentSession[]
+  agentHooks: AgentHooksInfo
   automations: Automation[]
   repos: RepoInfo[]
   hosts: HostInfo[]
@@ -300,7 +287,6 @@ export type UsageSnapshot = {
   mcp: McpInfo[]
   bots: BotInfo[]
   orchestration: OrchestrationInfo
-  artifacts: WorkflowArtifacts
   coverage: SourceCoverage[]
   warnings: string[]
 }

@@ -1,6 +1,7 @@
 // Reads Orca's own state through the CLI, one --json call per source. A source that fails or
 // returns an incomplete page is recorded in coverage instead of being treated as empty.
 import type {
+  AgentHookStatus,
   AgentSession,
   Automation,
   AutomationRun,
@@ -16,15 +17,15 @@ import type {
   SourceCoverage,
   SourceId,
   UsageSnapshot,
-  WorkflowArtifacts,
-  Worktree
+  Worktree,
+  WorktreeLink,
+  WorktreeLinkKind
 } from './protocol'
-import { scanWorkflowArtifacts } from './workflow-artifacts'
+import { readRepoConfig } from './repo-config'
+import type { RepoConfigReader } from './repo-config'
+import { activeGitRepoRefs, matchRepoInfo } from './worktree-index'
 
 export type Runner = (args: readonly string[]) => Promise<unknown>
-export type ArtifactScanner = (
-  worktrees: Worktree[]
-) => WorkflowArtifacts | Promise<WorkflowArtifacts>
 
 const AUTOMATION_RUN_PAGE_SIZE = 100
 const MAX_AUTOMATION_RUN_PAGES = 50
@@ -101,6 +102,97 @@ function truncate(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max) + '…'
 }
 
+function scalarText(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+function trimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function linkNumber(value: unknown): string {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : ''
+}
+
+function parseLinkValue(
+  value: unknown,
+  kind: WorktreeLinkKind,
+  prefix: string
+): WorktreeLink | null {
+  const scalar = trimmedString(value) || linkNumber(value)
+  if (scalar !== '') {
+    if (/^-?\d+$/.test(scalar) && Number(scalar) <= 0) return null
+    return { kind, label: `${prefix} ${scalar}`, state: '' }
+  }
+  const item = record(value)
+  if (!item) return null
+  const identifier =
+    linkNumber(item.number) ||
+    scalarText(item.id) ||
+    scalarText(item.key) ||
+    scalarText(item.identifier)
+  const title = trimmedString(item.title) || trimmedString(item.subject)
+  const url = trimmedString(item.url) || trimmedString(item.href)
+  const label = identifier ? `#${identifier}` : title || url
+  if (!label) return null
+  const state = text(item, 'state') || text(item, 'status')
+  return { kind, label: `${prefix} ${label}`, state }
+}
+
+function inferLinkKind(item: Record<string, unknown>, url: string): WorktreeLinkKind {
+  const hint = [item.kind, item.type, item.source]
+    .map(trimmedString).join(' ').toLowerCase().split(/[^a-z0-9]+/)
+  const lowerUrl = url.toLowerCase()
+  if (lowerUrl.includes('/pull/')) return 'pr'
+  if (lowerUrl.includes('/merge_requests/')) return 'gitlab-mr'
+  if (lowerUrl.includes('linear.app')) return 'linear'
+  if (lowerUrl.includes('/browse/')) return 'jira'
+  if (lowerUrl.includes('/-/issues/')) return 'gitlab-issue'
+  if (lowerUrl.includes('/issues/')) return hint.includes('gitlab') ? 'gitlab-issue' : 'issue'
+  if (hint.includes('pull') || hint.includes('pr')) return 'pr'
+  if (hint.includes('merge') || (hint.includes('gitlab') && hint.includes('mr'))) return 'gitlab-mr'
+  if (hint.includes('linear')) return 'linear'
+  if (hint.includes('jira')) return 'jira'
+  if (hint.includes('issue')) return hint.includes('gitlab') ? 'gitlab-issue' : 'issue'
+  return 'item'
+}
+
+function parseWorktreeLinks(item: Record<string, unknown>): WorktreeLink[] {
+  const links: WorktreeLink[] = []
+  const add = (link: WorktreeLink | null): void => {
+    if (link) links.push(link)
+  }
+  add(parseLinkValue(item.linkedPR, 'pr', 'PR'))
+  add(parseLinkValue(item.linkedIssue, 'issue', 'Issue'))
+  add(parseLinkValue(item.linkedLinearIssue, 'linear', 'Linear'))
+  add(parseLinkValue(item.linkedGitLabMR, 'gitlab-mr', 'MR'))
+  add(parseLinkValue(item.linkedGitLabIssue, 'gitlab-issue', 'Issue'))
+  for (const rawItem of array(item.linkedItems)) {
+    const linked = record(rawItem)
+    if (!linked) continue
+    const url = text(linked, 'url') || text(linked, 'href')
+    const kind = inferLinkKind(linked, url)
+    const label =
+      text(linked, 'title') ||
+      text(linked, 'label') ||
+      text(linked, 'key') ||
+      scalarText(linked.number) ||
+      url ||
+      'linked item'
+    const state = text(linked, 'state') || text(linked, 'status')
+    links.push({ kind, label, state })
+  }
+  const seen = new Set<string>()
+  return links.filter((link) => {
+    const key = `${link.kind}:${link.label}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 function parseWorktree(value: unknown): Worktree | null {
   const item = record(value)
   if (!item) return null
@@ -124,6 +216,7 @@ function parseWorktree(value: unknown): Worktree | null {
     liveTerminals: number(item, 'liveTerminalCount'),
     agentCount: array(item.agents).length,
     createdAt: number(item, 'createdAt'),
+    links: parseWorktreeLinks(item),
     lastActivityAt: number(item, 'lastActivityAt')
   }
 }
@@ -178,9 +271,7 @@ function parseEmbeddedAgent(
   const fields = parseAgentFields(value)
   if (!fields) return null
   return {
-    id:
-      fields.id ||
-      `worktree:${worktree.hostId}:${worktree.id}:embedded:${index}`,
+    id: fields.id || `worktree:${worktree.hostId}:${worktree.id}:embedded:${index}`,
     agent: fields.agent,
     kind: fields.kind,
     state: fields.state,
@@ -191,6 +282,16 @@ function parseEmbeddedAgent(
     worktreeId: worktree.id,
     updatedAt: fields.updatedAt || worktree.lastActivityAt
   }
+}
+
+function parseAgentHookStatus(value: unknown): AgentHookStatus | null {
+  const item = record(value)
+  if (!item) return null
+  const agent = trimmedString(item.agent)
+  const state = trimmedString(item.state)
+  const managedHooksPresent = item.managedHooksPresent
+  if (!agent || !state || typeof managedHooksPresent !== 'boolean') return null
+  return { agent, state, managedHooksPresent }
 }
 
 function parseAutomationRun(value: unknown): AutomationRun | null {
@@ -242,7 +343,9 @@ function parseRepo(value: unknown): RepoInfo | null {
     kind: text(item, 'kind'),
     setup: text(scripts, 'setup'),
     archive: text(scripts, 'archive'),
-    visibility: text(item, 'externalWorktreeVisibility')
+    visibility: text(item, 'externalWorktreeVisibility'),
+    sharedDirectoryCount: 0,
+    includePathCount: 0
   }
 }
 
@@ -395,8 +498,9 @@ function sourceIssues(value: unknown): string[] {
 
 export async function collectSnapshot(
   run: Runner = runOrcaJson,
-  scanArtifacts: ArtifactScanner = scanWorkflowArtifacts
+  readConfig: RepoConfigReader = readRepoConfig
 ): Promise<UsageSnapshot> {
+  const generatedAt = Date.now()
   const warnings: string[] = []
   async function safe(args: readonly string[], label: string): Promise<SourceResult> {
     try {
@@ -430,6 +534,13 @@ export async function collectSnapshot(
       label: 'Agent 会话',
       source: 'agents',
       listKey: 'agents'
+    },
+    {
+      key: 'agent-hooks',
+      args: ['agent', 'hooks', 'status'],
+      label: 'Agent 状态 hooks',
+      source: 'agent-hooks',
+      listKey: 'statuses'
     },
     { key: 'hosts', args: ['host', 'list'], label: '主机', source: 'hosts', listKey: 'hosts' },
     {
@@ -471,6 +582,7 @@ export async function collectSnapshot(
     }))
   )
   const raw = new Map<string, unknown[]>()
+  const payloads = new Map<string, unknown>()
   const coverage: SourceCoverage[] = []
   for (const { definition, result } of results) {
     if (result.error) {
@@ -496,6 +608,7 @@ export async function collectSnapshot(
       continue
     }
     raw.set(definition.key, payload.items)
+    payloads.set(definition.key, result.value)
     const issues = sourceIssues(result.value)
     if (issues.length > 0) {
       warnings.push(`${definition.label} 覆盖不完整：${issues.join('；')}`)
@@ -564,10 +677,45 @@ export async function collectSnapshot(
     if (!existing.updatedAt) existing.updatedAt = embedded.updatedAt
   }
 
+  const rawAgentHookStatuses = raw.get('agent-hooks') ?? []
+  const agentHookStatuses = compact(rawAgentHookStatuses.map(parseAgentHookStatus))
+  const droppedHooks = rawAgentHookStatuses.length - agentHookStatuses.length
+  if (droppedHooks > 0) markPartial('agent-hooks', droppedDetail(droppedHooks))
+  const hooksPayload = payloads.get('agent-hooks')
+  const hooksEnabled = record(hooksPayload)?.enabled
+  if (hooksPayload !== undefined && typeof hooksEnabled !== 'boolean') {
+    markPartial('agent-hooks', 'enabled 缺失或不是布尔值')
+  }
+  const agentHooks = { enabled: hooksEnabled === true, statuses: agentHookStatuses }
+
   const rawRepos = raw.get('repos') ?? []
-  const repos = compact(rawRepos.map(parseRepo))
-  const droppedRepos = rawRepos.length - repos.length
+  const parsedRepos = compact(rawRepos.map(parseRepo))
+  const droppedRepos = rawRepos.length - parsedRepos.length
   if (droppedRepos > 0) markPartial('repos', droppedDetail(droppedRepos))
+  const activeRefs = activeGitRepoRefs(worktrees, agents, generatedAt)
+  const activeRepos = new Set<RepoInfo>()
+  for (const ref of activeRefs) {
+    const matched = matchRepoInfo(ref, parsedRepos)
+    if (matched) activeRepos.add(matched)
+  }
+  const repos = parsedRepos.map((repo) => {
+    if (repo.kind !== 'git' || !activeRepos.has(repo)) return repo
+    try {
+      const config = readConfig(repo.path)
+      if (!config) return repo
+      return {
+        ...repo,
+        setup: repo.setup.trim() !== '' ? repo.setup : config.setup,
+        archive: repo.archive.trim() !== '' ? repo.archive : config.archive,
+        sharedDirectoryCount: config.sharedDirectories.length,
+        includePathCount: config.includePaths.length
+      }
+    } catch (error) {
+      markPartial('repos', `仓库配置「${repo.name}」读取失败：${errorText(error)}`)
+      return repo
+    }
+  })
+
   const rawHosts = raw.get('hosts') ?? []
   const hosts = compact(rawHosts.map(parseHost))
   const droppedHosts = rawHosts.length - hosts.length
@@ -647,69 +795,69 @@ export async function collectSnapshot(
   const runErrors: string[] = []
   const runIssues: string[] = []
   const parsedAutomations = await Promise.all(
-      automationItems.map(async (value) => {
-        const item = record(value)
-        const id = text(item, 'id')
-        if (!id) return null
-        const name = text(item, 'name') || id
-        const label = `自动化「${name}」运行记录`
-        const runs: AutomationRun[] = []
-        const seenCursors = new Set<string>()
-        let cursor: string | undefined
-        let pages = 0
-        let failed = false
-        for (;;) {
-          const args = [
-            'automations',
-            'runs',
-            '--id',
-            id,
-            '--limit',
-            String(AUTOMATION_RUN_PAGE_SIZE)
-          ]
-          if (cursor) args.push('--cursor', cursor)
-          const page = await safe(args, label)
-          if (page.error) {
-            runErrors.push(`${name}：${page.error}`)
-            failed = true
-            break
-          }
-          pages += 1
-          const issues = sourceIssues(page.value)
-          if (issues.length > 0) runIssues.push(`${name}：${issues.join('；')}`)
-          const pageRecord = record(page.value)
-          const pageRuns = pageRecord?.runs
-          if (!Array.isArray(pageRuns)) {
-            runErrors.push(`${name}：运行记录返回格式异常（缺少 runs 数组）`)
-            failed = true
-            break
-          }
-          const parsedRuns = compact(pageRuns.map(parseAutomationRun))
-          if (parsedRuns.length < pageRuns.length) {
-            runIssues.push(`${name}：有 ${pageRuns.length - parsedRuns.length} 条运行记录无法解析，已跳过`)
-          }
-          runs.push(...parsedRuns)
-          const next = pageRecord?.nextCursor
-          if (next === undefined || next === null || next === '') break
-          if (typeof next !== 'string') {
-            runIssues.push(`${name}：分页游标格式异常，已停止翻页`)
-            break
-          }
-          if (seenCursors.has(next)) {
-            runIssues.push(`${name}：运行记录分页游标重复，已停止翻页`)
-            break
-          }
-          if (pages >= MAX_AUTOMATION_RUN_PAGES) {
-            runIssues.push(
-              `${name}：运行记录超过 ${MAX_AUTOMATION_RUN_PAGES * AUTOMATION_RUN_PAGE_SIZE} 条，未继续翻页`
-            )
-            break
-          }
-          seenCursors.add(next)
-          cursor = next
+    automationItems.map(async (value) => {
+      const item = record(value)
+      const id = text(item, 'id')
+      if (!id) return null
+      const name = text(item, 'name') || id
+      const label = `自动化「${name}」运行记录`
+      const runs: AutomationRun[] = []
+      const seenCursors = new Set<string>()
+      let cursor: string | undefined
+      let pages = 0
+      let failed = false
+      for (;;) {
+        const args = [
+          'automations',
+          'runs',
+          '--id',
+          id,
+          '--limit',
+          String(AUTOMATION_RUN_PAGE_SIZE)
+        ]
+        if (cursor) args.push('--cursor', cursor)
+        const page = await safe(args, label)
+        if (page.error) {
+          runErrors.push(`${name}：${page.error}`)
+          failed = true
+          break
         }
-        return parseAutomation(value, runs, !failed)
-      })
+        pages += 1
+        const issues = sourceIssues(page.value)
+        if (issues.length > 0) runIssues.push(`${name}：${issues.join('；')}`)
+        const pageRecord = record(page.value)
+        const pageRuns = pageRecord?.runs
+        if (!Array.isArray(pageRuns)) {
+          runErrors.push(`${name}：运行记录返回格式异常（缺少 runs 数组）`)
+          failed = true
+          break
+        }
+        const parsedRuns = compact(pageRuns.map(parseAutomationRun))
+        if (parsedRuns.length < pageRuns.length) {
+          runIssues.push(`${name}：有 ${pageRuns.length - parsedRuns.length} 条运行记录无法解析，已跳过`)
+        }
+        runs.push(...parsedRuns)
+        const next = pageRecord?.nextCursor
+        if (next === undefined || next === null || next === '') break
+        if (typeof next !== 'string') {
+          runIssues.push(`${name}：分页游标格式异常，已停止翻页`)
+          break
+        }
+        if (seenCursors.has(next)) {
+          runIssues.push(`${name}：运行记录分页游标重复，已停止翻页`)
+          break
+        }
+        if (pages >= MAX_AUTOMATION_RUN_PAGES) {
+          runIssues.push(
+            `${name}：运行记录超过 ${MAX_AUTOMATION_RUN_PAGES * AUTOMATION_RUN_PAGE_SIZE} 条，未继续翻页`
+          )
+          break
+        }
+        seenCursors.add(next)
+        cursor = next
+      }
+      return parseAutomation(value, runs, !failed)
+    })
   )
   const automations = compact(parsedAutomations)
   const droppedAutomations = automationItems.length - automations.length
@@ -733,52 +881,11 @@ export async function collectSnapshot(
     if (runIssues.length > 0) warnings.push(`自动化运行记录覆盖不完整：${runIssues.join('；')}`)
   }
 
-  let artifacts: WorkflowArtifacts = {
-    features: [],
-    reviews: [],
-    scannedWorkspaces: 0,
-    unreadable: 0
-  }
-  const worktreeCoverage = coverage.find((item) => item.id === 'worktrees')
-  if (worktreeCoverage?.status === 'failed') {
-    // Artifact detection needs worktree roots. Scanning an empty list would look like a
-    // definitive absence of .scratch/.pstack-review pipelines.
-    const detail = `工作区列表不可用，未扫描工作流产物${worktreeCoverage.detail ? `：${worktreeCoverage.detail}` : ''}`
-    warnings.push(`工作流产物读取失败：${detail}`)
-    coverage.push({
-      id: 'artifacts',
-      label: '工作流产物',
-      status: 'failed',
-      detail
-    })
-  } else {
-    try {
-      artifacts = await scanArtifacts(worktrees)
-      const incompleteRoots = worktreeCoverage?.status !== 'ok'
-      const scanDetail =
-        artifacts.unreadable > 0
-          ? `${artifacts.unreadable} 个路径读取失败（扫描 ${artifacts.scannedWorkspaces} 个工作区）`
-          : `扫描 ${artifacts.scannedWorkspaces} 个工作区`
-      const detail = incompleteRoots ? `${scanDetail}；工作区列表不完整` : scanDetail
-      const status = artifacts.unreadable > 0 || incompleteRoots ? 'partial' : 'ok'
-      coverage.push({ id: 'artifacts', label: '工作流产物', status, detail })
-      if (status === 'partial') warnings.push(`工作流产物覆盖不完整：${detail}`)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      warnings.push(`工作流产物读取失败：${message}`)
-      coverage.push({
-        id: 'artifacts',
-        label: '工作流产物',
-        status: 'failed',
-        detail: message
-      })
-    }
-  }
-
   return {
-    generatedAt: Date.now(),
+    generatedAt,
     worktrees,
     agents,
+    agentHooks,
     automations,
     repos,
     hosts,
@@ -786,7 +893,6 @@ export async function collectSnapshot(
     mcp,
     bots,
     orchestration: { runs: orchestrationRuns, messages: orchestrationMessages },
-    artifacts,
     coverage,
     warnings
   }

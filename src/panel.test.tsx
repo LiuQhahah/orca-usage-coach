@@ -3,7 +3,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import { sampleReport } from './fixtures'
 
-test('shows the score, dimensions and recommendations', async () => {
+test('shows the score, doc-grounded dimensions, optional capabilities and recommendations', async () => {
   const report = sampleReport()
   const host = mockHost({
     requests: {
@@ -14,10 +14,14 @@ test('shows the score, dimensions and recommendations', async () => {
   const view = await mount(panel, { host })
 
   assert.ok(view.find({ text: new RegExp(`${report.score} / 100`) }), 'score shown')
-  assert.ok(view.find({ label: /工作区隔离/ }), 'dimension card shown')
-  assert.ok(view.find({ label: /工作流编排/ }), 'workflow dimension card shown')
-  assert.ok(view.find({ text: '工作流画像' }), 'workflow profile shown')
-  assert.ok(view.find({ text: /串行 Pipeline/ }), 'workflow pattern shown')
+  assert.ok(view.find({ label: /工作区隔离/ }), 'isolation card shown')
+  assert.ok(view.find({ label: /Agent 监督/ }), 'supervision card shown')
+  assert.ok(view.find({ label: /评审与交付/ }), 'delivery card shown')
+  assert.ok(view.find({ label: /可复现配置/ }), 'setup card shown')
+  assert.ok(view.find({ label: /检查点与清理/ }), 'hygiene card shown')
+  assert.ok(view.find({ text: '可选能力与扩展（不计分）' }), 'optional capabilities heading shown')
+  assert.ok(view.find({ text: /定时自动化/ }), 'optional capability shown')
+  assert.ok(view.find({ text: 'Worktrees' }), 'official doc link shown')
   assert.ok(view.find({ text: '改进建议' }), 'recommendations heading shown')
   assert.ok(view.find({ label: '值得表扬' }), 'wins card shown')
 
@@ -72,7 +76,7 @@ test('does not call usage healthy when the score is withheld and no advice exist
   const view = await mount(panel, { host })
 
   assert.ok(view.find({ label: '暂不评分' }), 'data-gap empty state shown')
-  assert.ok(!view.find({ text: '当前使用方式很健康' }), 'healthy claim withheld')
+  assert.ok(!view.find({ text: '当前没有未满足的核心标准' }), 'healthy claim withheld')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

@@ -2,9 +2,11 @@
 
 [English](README.md)
 
-一个 Orca 插件：读取本机 Orca 的使用状态，给出 0–100 分、六个维度的评分、你实际使用的工作流画像、值得表扬的做法，以及按优先级排序的改进建议。某个数据源缺失或不完整时，报告会明确标出数据缺口，而不是把它当作空数据来打分。
+一个 Orca 插件：以 Orca 官方文档 <https://orca.dev/docs> 为基准，为本机 Orca 使用情况打分。它从官方核心工作流的五个维度——工作区隔离、Agent 监督、评审与交付、可复现配置、检查点与清理——给出带证据和官方文档链接的评分，列出仅作信息展示的可选能力，并按影响排序给出具体改进建议。某个数据源缺失或不完整时，报告会明确标出数据缺口，而不是把它当作空数据来打分。
 
-数据只在本机读取：Orca 状态通过 `orca` CLI 获取，工作流产物识别会读取 worktree 里本地的 `.scratch/` 与 `.pstack-review/` 目录，最后一次报告保存在插件自己的存储里；不向任何外部服务发送数据。
+数据只在本机读取：Orca 状态通过本地 `orca` CLI 获取，仓库 setup/共享路径覆盖率还会读取活跃仓库主 checkout 的 `orca.yaml` 与 `.worktreeinclude`，最后一次报告保存在插件自己的存储里；不向任何外部服务发送数据。
+
+完整 rubric 与官方文档对照见 [`docs/SCORING.md`](docs/SCORING.md)。
 
 ## 安装
 
@@ -14,7 +16,7 @@
 orca plugin install LiuQhahah/orca-usage-coach --json
 ```
 
-会运行代码的插件（本插件是 `trusted-worker`）需要审批。首次安装会以退出码 3 结束并打印 fingerprint；确认申请的权限后，用该 fingerprint 批准：
+会运行代码的插件（本插件为 `trusted-worker`）需要审批。首次安装以退出码 3 结束并打印 fingerprint；确认请求的权限后，用打印出的 fingerprint 审批：
 
 ```sh
 orca plugin install LiuQhahah/orca-usage-coach --approve <fingerprint> --json
@@ -26,92 +28,94 @@ orca plugin install LiuQhahah/orca-usage-coach --approve <fingerprint> --json
 orca plugin open <plugin-key> --panel usage-coach
 ```
 
-不指定版本时，Orca 会安装最新的 `vX.Y.Z` tag；没有 tag 时安装默认分支。指定版本：
+不指定版本时，Orca 会安装最新的 `vX.Y.Z` tag（没有 tag 时使用默认分支）。固定版本：
 
 ```sh
-orca plugin install LiuQhahah/orca-usage-coach@v0.2.0 --json
+orca plugin install LiuQhahah/orca-usage-coach@v0.3.0 --json
 ```
 
-## 它看什么
+## 评分内容
 
-| 维度 | 权重 | 信号 |
-| --- | --- | --- |
-| 工作区隔离 | 25% | 非 main 工作区、main 上的活跃 agent 会话、同一工作区的并行活跃会话 |
-| Agent 协作 | 15% | 活跃与历史会话、working/waiting/blocked 状态 |
-| 工作流编排 | 15% | 工作流画像中的模式、`.scratch` 中 `ready-for-agent` 队列、待处理决策门/阻塞编排任务 |
-| 自动化可靠性 | 15% | 启用的自动化、逐个自动化的失败运行、失败日志（例如 `command not found`） |
-| 配置与集成 | 10% | 常用仓库的 setup/archive hook、远程主机连接、标记为新工作区默认启用的 MCP 服务 |
-| 日常整理 | 20% | 7 天无活动的非 main 工作区、inactive 未清理、状态/评论覆盖、终端数量 |
+| 维度 | 权重 | 标准 | 官方依据 |
+| --- | --- | --- | --- |
+| 工作区隔离 | 25% | 最近 Agent 会话运行在非 main Git worktree；同一工作区不并行多个活跃会话 | [Worktrees](https://orca.dev/docs/model/worktrees)、[Your first 3-agent session](https://orca.dev/docs/first-session)、[Race three agents](https://orca.dev/docs/recipes/parallel-agents) |
+| Agent 监督 | 15% | Agent status hooks 已启用并覆盖在用 Agent；没有 blocked 的活跃会话；最近窗口跨 Git worktree 使用多个会话 | [Agents & sessions](https://orca.dev/docs/model/agents-sessions)、[Agent hooks & memory](https://orca.dev/docs/agents/hooks-memory)、[Your first 3-agent session](https://orca.dev/docs/first-session) |
+| 评审与交付 | 20% | 最近活跃的非 main Git worktree 有关联 PR/issue 上下文，以及 PR/MR 或 `in-review`/`completed` 阶段信号 | [Hosted reviews](https://orca.dev/docs/review/github)、[Diff viewer](https://orca.dev/docs/review/diff-viewer)、[Annotate AI Diff](https://orca.dev/docs/review/annotate-ai-diff)、[Commit & push](https://orca.dev/docs/review/commit-push)、[Worktree lifecycle](https://orca.dev/docs/model/worktrees#per-feature-lifecycle) |
+| 可复现配置 | 15% | 活跃 Git 仓库配置 setup hook、共享目录或 `.worktreeinclude`、archive hook | [orca.yaml & .worktreeinclude](https://orca.dev/docs/model/orca-yaml)、[Shared directories & gitignored files](https://orca.dev/docs/model/worktrees#shared-directories--gitignored-files)、[Worktree setup hooks](https://orca.dev/docs/agents/hooks-memory#worktree-setup-hooks) |
+| 检查点与清理 | 25% | 最近活跃非 main worktree 或文件夹工作区有 comment checkpoint；没有超过 7 天无活动且无活跃 Agent 的非 main worktree 或文件夹工作区；没有 inactive 遗留工作区 | [Worktree checkpoints](https://orca.dev/docs/cli/worktree-checkpoints)、[Hygiene](https://orca.dev/docs/recipes/jump-worktrees#hygiene)、[Automatic workspace cleanup](https://orca.dev/docs/model/worktrees#automatic-workspace-cleanup) |
 
-**工作流画像**会列出从本机状态识别出的 8 种模式：串行 Pipeline、并行工作区、技能阶段流水线、独立验证闭环、定时自动化、Bot 角色工作流、Orca 内置编排、交接/消息协作。它是描述性的，不鼓励“模式越多越好”，也不会因为模式数量加分；只有可观测的流转停滞才扣分——`ready-for-agent` 队列有至少 3 个票据，或存在未解决的决策门/阻塞的编排任务。
+实践类标准使用 **14 天窗口**；清理类标准检查全部未归档的非 main 工作区。官方文档把核心流程定义为 **add → worktree → agent → watch → diff → ship**，并把可选/实验能力单独描述。可选能力（定时自动化、MCP、Bot、Orchestration、远程主机、插件）放在不计分的信息块里展示，不会改变分数。`.scratch/`、`.pstack-review/` 等第三方约定不属于评分基准。
 
 ## 评分方式
 
-- 每个维度从 100 分开始，只在快照里出现对应信号时扣分；面板会在维度卡片下列出这些扣分项。
-- 总分是六个维度的加权和。每条建议会给出按“移除这条扣分项”重算得到的准确综合分增量（该维度已到下限时为 0），并按影响排序。总分暂不给出时，建议也不会把这些增量显示成 0。
-- 读取失败或不完整的数据源（CLI 输出缺失、结果截断、主机未覆盖）会在报告里单独标出。只要有维度缺少可信数据，总分就暂不给出（`NA`），依赖该数据的建议也不会生成。只用于画像展示的数据源（Bot、编排消息、编排运行）缺失时，对应模式标为“数据不可用”，不会扣掉工作流分数；工作流产物是工作流维度评分的必要数据。
-- 完全没有可评估的 Orca 使用数据时标记为 `insufficient`，而不是给低分。旧 schema 的缓存报告会重新扫描。
-- 评分是**改进提示**而不是审计结论：它偏好可复现的隔离、可靠自动化和整洁的交接，不奖励单纯“开了更多终端”。
+- 评分是**正向 rubric**，不是“100 分起扣分”。每条标准会给出 `满足` / `部分满足` / `未满足` / `不适用` 状态、证据和 Orca 官方文档链接。
+- 维度分数为 `round(100 × 已得分 / 适用标准总分)`，总分是五个维度的加权和。缺失文档推荐的做法记 0 分；逻辑上不适用的标准（例如没有活跃会话时的“无 blocked 会话”）不计入分母。有 Orca 使用数据但某维度所有标准都不适用时，该维度记 0 分。
+- **评审与交付是元数据代理。** 插件只读取 linked PR/issue/Linear/GitLab 元数据和 workspace 阶段状态；它无法观察你是否打开过 diff、是否留过行内批注或是否 commit，也不会声称发生过逐行审查。
+- 必要数据源失败或不完整（CLI 输出缺失、结果截断、主机未覆盖、Agent hooks 状态读取失败）时，受影响维度不评分；只要有维度未评分，总分就暂不给出（`NA`），该维度的建议也被抑制。可选能力的数据源缺失只会把对应能力标为不可用，并把置信度降为 `partial`，不会扣总分。
+- 完全没有可评估的 Orca 工作区或 Agent 会话时标记为 `insufficient`，而不是给低分。缓存报告使用旧 schema，或维度、标准、可选能力不完整时，插件会重新扫描。
+- 计分维度的建议会给出预计可改善的综合分；总分暂不给出时，预计改善分也显示为 `null` 而不估算。可选能力只给 0 分的提示建议；已启用自动化失败、MCP 闲置、远程主机未连接和编排停滞会出现在建议或能力信息块里，不改变分数。
 
-## 开发与验证
+## 开发
 
 ```sh
 ./scripts/check.sh
 ```
 
-脚本依次执行 `orca plugin types .`、`orca plugin validate .`、`orca plugin test .`、`orca plugin check .` 和 TypeScript 检查。类型检查优先使用已安装的 `tsc`；没有时通过 `npx` 使用固定版本的 TypeScript，并把 npm 缓存放进系统临时目录，避免污染全局 npm 缓存。
+脚本会运行 `orca plugin types .`、`orca plugin validate .`、`orca plugin test .`、`orca plugin check .` 和 TypeScript 检查。有已安装的 `tsc` 时使用它；否则通过 `npx` 使用固定版本的 TypeScript，并把 npm 缓存放在系统临时目录下，避免触碰全局 npm 缓存。
 
-GitHub Actions 会在 Ubuntu 上针对 Orca 1.4.312 运行同一套检查。工作流锁定 action 版本和 Orca 下载文件的校验和，并在复制插件编写资源前核对 Orca 的精确 commit。
+GitHub Actions 会在 Ubuntu 上针对 Orca 1.4.312 运行同样的检查；workflow 固定 action revision、Orca 下载校验和以及 Orca 源码 commit 来复制插件 authoring resources。
 
-`orca plugin check` 使用 `src/fixtures.ts` 里的确定性报告渲染面板，不依赖实时 CLI；真实数据路径由 worker 在还没有缓存报告时首次打开，或点击“重新扫描”时执行。
+如需对本机 Orca CLI 做只读实时检查，运行 `./scripts/live-report.sh`；它会编译纯核心并打印当前分数、标准状态和建议。
 
-## 本地加载到 Orca
+`orca plugin check` 使用 `src/fixtures.ts` 中的确定性 sample / healthy 报告渲染面板，不依赖实时 CLI。真实数据路径会在 worker 首次打开面板且没有缓存报告时运行，或在点击**重新扫描**时运行。
 
-首次加载 `trusted-worker` 插件需要审批。先拿到当前文件对应的 fingerprint：
+## 在 Orca 中本地加载
+
+首次加载 `trusted-worker` 插件需要审批。先获取当前文件的 fingerprint：
 
 ```sh
 orca plugin dev load . --json
 ```
 
-确认输出里的授权范围后，用返回的 fingerprint 加载：
+确认输出中的权限后，用返回的 fingerprint 加载：
 
 ```sh
 orca plugin dev load . --approve <fingerprint>
 orca plugin open local.usage-coach --panel usage-coach
 ```
 
-fingerprint 会随文件内容和访问权限变化；不要把它写死。
+fingerprint 会随文件内容和请求权限变化，不要硬编码。
 
-开发时也可直接调用 worker：
+开发时可以直接调用 worker：
 
 ```sh
 orca plugin dev request . usage.refresh
 ```
 
-`orca plugin dev watch .` 会加载目录、打印日志与重载信息。Ctrl-C 会卸载该插件，但仅当它在 watch 前尚未加载；若此前已加载，需再按一次 Ctrl-C 退出。
+`orca plugin dev watch .` 会加载目录并打印日志和 reload 事件。Ctrl-C 会卸载插件，但只在该目录之前未加载过时生效；如果之前已经加载，再按一次 Ctrl-C 退出。
 
 ## 文件
 
-- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`host list`、`automations list/runs`、`plugin list`、`mcp list`、`bot list`、`orchestration run-list`（非 legacy Run 还会调用 `task-list` / `gate-list`）、`orchestration inbox` 采集快照。每个来源都有 `ok` / `partial` / `failed` 覆盖状态；返回结构异常、无法解析的记录、结果截断和主机未覆盖都会被记录。自动化运行历史按 `nextCursor` 翻页直到取完，并设置页数上限。worktree 行里内嵌的 agent 会话会和 `agent list` 合并，避免当前主机列表之外的会话被静默丢掉；同时对当前 worktree 路径执行本地工作流产物扫描。
-- `src/workflow-artifacts.ts`：扫描本地 worktree 根目录下的 `.scratch/<feature>/` spec/issues 流水线（统计 `done`、`ready-for-agent`、`ready-for-human`、`needs-triage`）和 `.pstack-review/` 评审产物。重复的 checkout 路径只扫描一次；同一仓库/特性目录跨 worktree 时按每个状态桶取最大值合并，避免复制出来的 checkout 被重复计数。远程主机上的 worktree 会跳过。
-- `src/analyzer.ts`：纯函数评分、工作流画像识别与建议生成，不依赖 Orca API，可用固定快照测试。
-- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；只在缓存报告的 schema 与结构都与当前版本一致时读取，缺少报告时扫描，刷新时强制重新采集。
-- `src/panel.tsx`：评分或数据缺口状态、带扣分项的维度条、工作流画像卡片、建议折叠项、值得表扬、关键信号。
-- `src/fixtures.ts`：测试与 `panel.check.ts` 的确定性样例。
+- `docs/SCORING.md`：rubric、权重、时间窗口、证据边界和 Orca 官方文档链接。
+- `GLOSSARY.md`：评分模型使用的领域术语。
+- `src/collector.ts`：通过 `orca worktree ps`、`repo list`、`agent list`、`agent hooks status`、`host list`、`automations list/runs`、`plugin list`、`mcp list`、`bot list`、`orchestration run-list`（非 legacy Run 还会调用 `task-list` / `gate-list`）与 `orchestration inbox` 采集快照。每个来源都有 `ok` / `partial` / `failed` 覆盖状态；返回格式异常、无法解析的记录行、结果截断和主机未覆盖都会被记录。自动化运行记录会按 `nextCursor` 翻页直到结束，并设置页数上限。worktree 行里内嵌的 Agent 会话会和 `agent list` 合并，worktree 行里的 linked PR/issue/Linear/Jira/GitLab 元数据会映射为 links。
+- `src/repo-config.ts`：读取活跃仓库主 checkout 的 `orca.yaml` 中 `scripts.setup`、`scripts.archive`、`worktree.sharedDirectories`，以及 `.worktreeinclude` 中的字面量路径。
+- `src/worktree-index.ts`：采集器与分析器共用的 14 天/7 天活动判断、worktree 解析和活跃 Git 仓库选择逻辑。
+- `src/analyzer.ts`：纯函数五维度正向 rubric 评分、可选能力摘要和建议生成；不依赖 Orca API，可用固定快照测试。
+- `src/worker.ts`：注册 `usage.get` / `usage.refresh`；只在缓存报告 schema 与嵌套结构都符合当前版本时读取，缺少或格式异常时扫描，刷新时强制重新采集。
+- `src/panel.tsx`：评分或数据缺口状态、带标准/证据/官方文档链接的维度卡片、不计分的可选能力信息块、建议折叠项、值得表扬和关键信号。
+- `src/fixtures.ts`：测试与 `panel.check.ts` 的确定性 sample / healthy 快照。
 - `src/protocol.ts`：跨 worker/panel 的数据契约与 Orca 请求声明。
 
 ## 注意
 
-- 设置/归档脚本覆盖率只统计“当前会用到的仓库”（非 main git worktree 或活跃 agent 会话涉及的仓库），不会被大量休眠仓库稀释。匹配时优先使用 Orca 的仓库 ID，因此两个显示名相同的仓库不会互相套用 hook。
-- 自动化失败按每个自动化自己的运行记录计算，且只取最近 6 次运行；更早的失败不计入当前分数。当该自动化的输出包含 `command not found: <agent>` 时，报告能直接指出“agent 未安装/不在 PATH”。
-- 活跃 agent 会话无法匹配到工作区时，只暂不给出工作区隔离维度分数；Agent 协作和日常整理维度仍按可见数据评分。
-- 清理建议以 `orca workspace cleanup preview --json` 开头；最终是否移除由 Orca 的预览规则决定，报告不会假设所有 inactive 工作区都能删。
-- MCP 扣分只针对标记为“新工作区默认启用”、却没有任何启用工作区的服务；明确关闭默认启用的服务不会被误判。
-- 表扬扩展插件时会排除 Orca Usage Coach 自身、官方/内置插件和本地开发插件。
-- 工作流画像说明：串行模式反映当前 `agent list` 与 worktree 行内嵌会话；并行工作区统计非 main 工作区；Orca 内置编排不计 legacy 状态；交接模式反映当前可读的编排邮箱（历史邮件可能已被 Orca 清理）。产物约定是可选的：没有 `.scratch` / `.pstack-review` 目录只是不识别这些模式。`.scratch` 票据状态里 `needs-info` 归入 `needs-triage`，其他状态统一计入“其他”但不单列。
-- 面板文案和改进建议目前为中文，README 提供中英双语；欢迎补充其他语言。
+- 活跃 Git 仓库指最近 14 天内活跃的非 main Git worktree 或 Agent 会话涉及的仓库，避免 setup 覆盖率被休眠仓库稀释；目录工作区和匹配不到仓库的标签不计入。仓库列表带 repo ID 时按 ID 匹配，避免同名仓库互相继承 hook。
+- 自动化运行历史会完整采集（有界翻页），但失败建议只检查每个自动化最近 6 次运行；可选建议在输出包含 `command not found: <agent>` 时能直接指出“Agent 未安装/不在 PATH”。
+- MCP 闲置建议只针对“新工作区默认启用但启用工作区数为 0”的服务；刻意关闭默认启用的服务不会触发。外部插件计数排除 Orca Usage Coach 自身、官方/内置插件和本地开发插件。
+- 清理建议以 `orca workspace cleanup preview --json` 开头；最终是否移除由 Orca 的预览规则决定，报告不会假设所有 stale / inactive 工作区都能删。
+- Agent status hooks 来自 `orca agent hooks status --json`；监督维度会检查全局开关以及最近窗口在用 Agent 的 managed hooks。
 - 报告里的分数会随着 Orca 状态变化；面板按钮会强制重新采集。若 CLI 暂时不可用，面板显示失败原因，不会用旧数据静默覆盖新结果。
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+MIT. See [LICENSE](LICENSE).
