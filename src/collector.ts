@@ -224,6 +224,7 @@ function parseWorktree(value: unknown): Worktree | null {
 type AgentFields = {
   item: Record<string, unknown>
   id: string
+  paneKey: string
   agent: string
   kind: string
   state: string
@@ -238,6 +239,7 @@ function parseAgentFields(value: unknown): AgentFields | null {
   return {
     item,
     id,
+    paneKey: trimmedString(item.paneKey),
     agent: text(item, 'agent') || text(item, 'agentType'),
     kind: text(item, 'kind'),
     state: text(item, 'state'),
@@ -246,11 +248,17 @@ function parseAgentFields(value: unknown): AgentFields | null {
   }
 }
 
+function paneAgentId(paneKey: string): string {
+  return paneKey ? `pane:${paneKey}` : ''
+}
+
 function parseAgent(value: unknown): AgentSession | null {
   const fields = parseAgentFields(value)
-  if (!fields || !fields.id) return null
+  if (!fields) return null
+  const id = fields.id || paneAgentId(fields.paneKey)
+  if (!id) return null
   return {
-    id: fields.id,
+    id,
     agent: fields.agent,
     kind: fields.kind,
     state: fields.state,
@@ -266,12 +274,18 @@ function parseAgent(value: unknown): AgentSession | null {
 function parseEmbeddedAgent(
   value: unknown,
   worktree: Worktree,
-  index: number
+  index: number,
+  agentIdByPaneKey: ReadonlyMap<string, string>
 ): AgentSession | null {
   const fields = parseAgentFields(value)
   if (!fields) return null
+  const id =
+    fields.id ||
+    (fields.paneKey
+      ? agentIdByPaneKey.get(fields.paneKey) ?? paneAgentId(fields.paneKey)
+      : `worktree:${worktree.hostId}:${worktree.id}:embedded:${index}`)
   return {
-    id: fields.id || `worktree:${worktree.hostId}:${worktree.id}:embedded:${index}`,
+    id,
     agent: fields.agent,
     kind: fields.kind,
     state: fields.state,
@@ -642,22 +656,32 @@ export async function collectSnapshot(
   const worktrees = compact(parsedWorktrees.map((entry) => entry.worktree))
   const droppedWorktrees = parsedWorktrees.length - worktrees.length
   if (droppedWorktrees > 0) markPartial('worktrees', droppedDetail(droppedWorktrees))
+
+  const rawAgents = raw.get('agents') ?? []
+  const parsedAgents = rawAgents.map((value) => ({ value, agent: parseAgent(value) }))
+  const agents = compact(parsedAgents.map((entry) => entry.agent))
+  const droppedAgents = parsedAgents.length - agents.length
+  if (droppedAgents > 0) markPartial('agents', droppedDetail(droppedAgents))
+  const agentIdByPaneKey = new Map<string, string>()
+  for (const { value, agent } of parsedAgents) {
+    if (!agent) continue
+    const item = record(value)
+    const paneKey = item ? trimmedString(item.paneKey) : ''
+    if (paneKey) agentIdByPaneKey.set(paneKey, agent.id)
+  }
+
   const embeddedAgents: AgentSession[] = []
   for (const { value, worktree } of parsedWorktrees) {
     if (!worktree) continue
     const item = record(value)
     if (!item) continue
-    const rawAgents = array(item.agents)
-    for (const [index, rawAgent] of rawAgents.entries()) {
-      const agent = parseEmbeddedAgent(rawAgent, worktree, index)
+    const rawEmbeddedAgents = array(item.agents)
+    for (const [index, rawAgent] of rawEmbeddedAgents.entries()) {
+      const agent = parseEmbeddedAgent(rawAgent, worktree, index, agentIdByPaneKey)
       if (agent) embeddedAgents.push(agent)
     }
   }
 
-  const rawAgents = raw.get('agents') ?? []
-  const agents = compact(rawAgents.map(parseAgent))
-  const droppedAgents = rawAgents.length - agents.length
-  if (droppedAgents > 0) markPartial('agents', droppedDetail(droppedAgents))
   const agentById = new Map(agents.map((agent) => [agent.id, agent]))
   for (const embedded of embeddedAgents) {
     const existing = agentById.get(embedded.id)
