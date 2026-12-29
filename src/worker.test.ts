@@ -1542,6 +1542,81 @@ test('collector marks malformed rows as partial coverage', async () => {
   assert.ok(snapshot.warnings.some((warning) => warning.includes('1 条记录无法解析')))
 })
 
+test('collector keeps terminal agents without session ids by pane key and merges them with worktrees', async () => {
+  const now = Date.now()
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'worktree ps --limit 10000') {
+      return {
+        worktrees: [
+          {
+            worktreeId: 'w1',
+            repo: 'demo',
+            hostId: 'local',
+            displayName: 'feature',
+            lastActivityAt: now,
+            agents: [
+              { paneKey: 'pane-no-id', agent: 'dsh', state: 'done', conversationName: 'No id' },
+              { paneKey: 'pane-with-id', state: 'done' }
+            ]
+          }
+        ]
+      }
+    }
+    if (key === 'agent list') {
+      return {
+        agents: [
+          {
+            orcaSessionId: null,
+            kind: 'terminal',
+            agent: 'dsh',
+            state: 'done',
+            paneKey: 'pane-no-id',
+            worktreeId: 'w1',
+            title: 'No id',
+            updatedAt: now
+          },
+          {
+            orcaSessionId: 's1',
+            kind: 'terminal',
+            paneKey: 'pane-with-id',
+            worktreeId: 'w1',
+            title: 'Has id',
+            updatedAt: now
+          }
+        ]
+      }
+    }
+    const empty = emptyCollectorSource(key)
+    if (empty !== undefined) return empty
+    return {}
+  })
+
+  assert.equal(snapshot.coverage.find((item) => item.id === 'agents')?.status, 'ok')
+  assert.deepEqual(
+    snapshot.agents.map((agent) => agent.id).sort(),
+    ['pane:pane-no-id', 's1']
+  )
+  assert.equal(snapshot.agents.find((agent) => agent.id === 'pane:pane-no-id')?.worktreeId, 'w1')
+  assert.equal(snapshot.agents.find((agent) => agent.id === 's1')?.workspace, 'feature')
+})
+
+test('collector marks agent rows without any identifier as partial', async () => {
+  const snapshot = await collectSnapshot(async (args) => {
+    const key = args.join(' ')
+    if (key === 'agent list') {
+      return { agents: [{ kind: 'terminal', agent: 'dsh', state: 'done' }] }
+    }
+    const empty = emptyCollectorSource(key)
+    if (empty !== undefined) return empty
+    return {}
+  })
+
+  assert.equal(snapshot.coverage.find((item) => item.id === 'agents')?.status, 'partial')
+  assert.ok(snapshot.warnings.some((warning) => warning.includes('1 条记录无法解析')))
+  assert.equal(snapshot.agents.length, 0)
+})
+
 test('malformed agent status hooks are partial data and withhold supervision', async () => {
   const statuses = [
     { agent: 'codex', state: 'installed' },
